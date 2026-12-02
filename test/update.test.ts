@@ -1,0 +1,140 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { memoryStorage, openPlaces, type ReleaseStorage } from "../src/index.js";
+import { ID, MANIFEST_URL, dataVersion, fakeServer, fixturePlaces, makeRelease } from "./helpers.js";
+
+/** Release 2: the named camp renamed and one place added. */
+function release2() {
+  const places = fixturePlaces().map((p) => (p.id === ID.namedCamp ? { ...p, name: "Wattle Flat Camping Area" } : p));
+  places.push({ ...fixturePlaces()[0]!, id: "ocdb_01J00000000000000000000010", name: "New Camp" });
+  return makeRelease({ n: 2, places });
+}
+
+async function openRelease1(storage: ReleaseStorage = memoryStorage()) {
+  const server = fakeServer();
+  server.publish(makeRelease());
+  const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage });
+  server.requests.length = 0;
+  return { server, places, storage };
+}
+
+describe("checking for an update", () => {
+  it("downloads nothing but the manifest when data_version has not changed", async () => {
+    const { server, places } = await openRelease1();
+    const result = await places.update();
+    assert.deepEqual(result, { status: "up_to_date", dataVersion: dataVersion(1) });
+    assert.deepEqual(server.requests, [MANIFEST_URL]);
+  });
+
+  it("downloads and opens a release with a new data_version", async () => {
+    const { server, places } = await openRelease1();
+    const next = server.publish(release2());
+    const result = await places.update();
+    assert.deepEqual(result, { status: "updated", dataVersion: dataVersion(2) });
+    assert.deepEqual(server.requests, [MANIFEST_URL, next.placesUrl, next.mergedUrl]);
+    assert.equal(places.size, 9);
+    assert.equal(places.get(ID.namedCamp)?.name, "Wattle Flat Camping Area");
+    assert.equal(places.info.source, "download");
+    assert.deepEqual(places.lastUpdate, result);
+  });
+
+  it("keeps the open release when the new one fails its checksum", async () => {
+    const { server, places } = await openRelease1();
+    const next = server.publish(release2());
+    server.damage(next.placesUrl);
+    const result = await places.update();
+    assert.equal(result.status, "failed");
+    assert.equal(result.reason, "checksum");
+    assert.equal(result.dataVersion, dataVersion(1));
+    assert.equal(places.get(ID.namedCamp)?.name, "Wattle Flat Camp");
+  });
+
+  it("refuses an unknown format_version and keeps the last good copy, in memory and in storage", async () => {
+    const storage = memoryStorage();
+    const { server, places } = await openRelease1(storage);
+    server.publish(makeRelease({ n: 2, formatVersion: 14 }));
+    const result = await places.update();
+    assert.equal(result.status, "format_unsupported");
+    assert.equal(result.dataVersion, dataVersion(1));
+    assert.deepEqual(server.requests, [MANIFEST_URL]);
+    assert.equal(places.size, 8);
+
+    server.setOffline(true);
+    const reopened = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage });
+    assert.equal(reopened.dataVersion, dataVersion(1));
+    assert.equal(reopened.lastUpdate?.reason, "network");
+  });
+
+  it("keeps the open release when the network fails", async () => {
+    const { server, places } = await openRelease1();
+    server.publish(release2());
+    server.setOffline(true);
+    const result = await places.update();
+    assert.equal(result.status, "failed");
+    assert.equal(result.reason, "network");
+    assert.equal(places.dataVersion, dataVersion(1));
+  });
+
+  it("keeps the open release when the manifest is not one it can read", async () => {
+    const { server, places } = await openRelease1();
+    server.publish(makeRelease({ n: 2, edit: (m) => delete m.places }));
+    const result = await places.update();
+    assert.equal(result.status, "failed");
+    assert.equal(result.reason, "manifest");
+    assert.equal(places.dataVersion, dataVersion(1));
+  });
+
+  it("keeps the open release when the new one cannot be stored", async () => {
+    const storage = memoryStorage();
+    const { server, places } = await openRelease1(storage);
+    server.publish(release2());
+    const failing: ReleaseStorage = { ...storage, write: async () => Promise.reject(new Error("disk full")) };
+    const reopened = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage: failing, update: false });
+    const result = await reopened.update();
+    assert.equal(result.status, "failed");
+    assert.equal(result.reason, "storage");
+    assert.equal(reopened.dataVersion, dataVersion(1));
+    assert.equal(places.dataVersion, dataVersion(1));
+  });
+
+  it("shares one download between calls made at the same time", async () => {
+    const { server, places } = await openRelease1();
+    server.publish(release2());
+    const [a, b] = await Promise.all([places.update(), places.update()]);
+    assert.deepEqual(a, b);
+    assert.equal(server.requests.filter((url) => url === MANIFEST_URL).length, 1);
+  });
+
+  it("stores the new release so the next run opens it without a download", async () => {
+    const storage = memoryStorage();
+    const { server, places } = await openRelease1(storage);
+    server.publish(release2());
+    await places.update();
+    server.requests.length = 0;
+    const reopened = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage, update: false });
+    assert.deepEqual(server.requests, []);
+    assert.equal(reopened.dataVersion, dataVersion(2));
+    assert.equal(reopened.info.source, "storage");
+  });
+
+  it("removes the old release's files from storage once the new one is stored", async () => {
+    const keys = new Set<string>();
+    const inner = memoryStorage();
+    const storage: ReleaseStorage = {
+      read: (key) => inner.read(key),
+      write: async (key, bytes) => {
+        keys.add(key);
+        await inner.write(key, bytes);
+      },
+      remove: async (key) => {
+        keys.delete(key);
+        await inner.remove(key);
+      },
+    };
+    const { server, places } = await openRelease1(storage);
+    const next = server.publish(release2());
+    await places.update();
+    const sha = (entry: unknown) => (entry as { sha256: string }).sha256;
+    assert.deepEqual([...keys].sort(), ["manifest.json", `merged-${sha(next.manifest.merged)}.ndjson.gz`, `places-${sha(next.manifest.places)}.ndjson.gz`].sort());
+  });
+});

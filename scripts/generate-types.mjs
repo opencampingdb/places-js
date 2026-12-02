@@ -1,0 +1,137 @@
+// Writes src/generated.ts, the place record types and the kind table, from
+// the data repository's schema/place.schema.json and schema/kinds.json.
+//
+//   node scripts/generate-types.mjs <ref>
+//
+// <ref> is a commit or tag of opencampingdb/data. The files are read from
+// raw.githubusercontent.com at that ref, so the output names exactly which
+// schema it came from. Run it when a new format adds a fact, then commit
+// src/generated.ts.
+
+import { writeFile } from "node:fs/promises";
+
+const ref = process.argv[2];
+if (!ref) {
+  console.error("usage: node scripts/generate-types.mjs <ref of opencampingdb/data>");
+  process.exit(2);
+}
+
+async function load(path) {
+  const url = `https://raw.githubusercontent.com/opencampingdb/data/${ref}/${path}`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
+  return res.json();
+}
+
+const schema = await load("schema/place.schema.json");
+const kinds = await load("schema/kinds.json");
+
+const OPEN = " | (string & {})";
+const ident = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const key = (name) => (ident.test(name) ? name : JSON.stringify(name));
+
+/** A JSDoc block, or nothing when there is no text. */
+function doc(node, indent) {
+  const parts = [];
+  if (typeof node.description === "string") parts.push(node.description);
+  if (typeof node["x-osm"] === "string") parts.push(`OSM: ${node["x-osm"]}`);
+  if (typeof node["x-ocdb-class"] === "string") parts.push(`Class: ${node["x-ocdb-class"]}`);
+  if (node.deprecated === true) parts.push("@deprecated Retired: no new values are taken.");
+  if (parts.length === 0) return "";
+  const text = parts.join("\n\n").replace(/\*\//g, "* /");
+  const lines = text.split("\n").map((line) => `${indent} *${line ? ` ${line}` : ""}`);
+  return `${indent}/**\n${lines.join("\n")}\n${indent} */\n`;
+}
+
+/** The TypeScript type for a schema node. Objects accept fields they do not know. */
+function type(node, indent) {
+  if (node.const !== undefined) return JSON.stringify(node.const);
+  if (Array.isArray(node.enum)) {
+    const open = typeof node.description === "string" && /may be added/i.test(node.description) && node.enum.every((v) => typeof v === "string");
+    return node.enum.map((v) => JSON.stringify(v)).join(" | ") + (open ? OPEN : "");
+  }
+  if (Array.isArray(node.oneOf)) return node.oneOf.map((n) => type(n, indent)).join(" | ");
+  const types = Array.isArray(node.type) ? node.type : node.type ? [node.type] : [];
+  if (types.length > 1) return types.map((t) => type({ ...node, type: t }, indent)).join(" | ");
+  switch (types[0]) {
+    case "string":
+      return "string";
+    case "integer":
+    case "number":
+      return "number";
+    case "boolean":
+      return "boolean";
+    case "null":
+      return "null";
+    case "array":
+      return `Array<${node.items ? type(node.items, indent) : "unknown"}>`;
+    case "object":
+      return object(node, indent);
+    default:
+      return "unknown";
+  }
+}
+
+function object(node, indent) {
+  const inner = `${indent}  `;
+  const required = new Set(node.required ?? []);
+  const lines = [];
+  for (const [name, child] of Object.entries(node.properties ?? {})) {
+    lines.push(`${doc(child, inner)}${inner}${key(name)}${required.has(name) ? "" : "?"}: ${type(child, inner)};`);
+  }
+  const patterns = Object.values(node.patternProperties ?? {});
+  // A map keyed by fact name (fact_dates, fact_rules): its values have one
+  // type, and a key the package does not know may still appear.
+  if (lines.length === 0 && patterns.length > 0) return `Record<string, ${patterns.map((p) => type(p, inner) + (Array.isArray(p.enum) ? OPEN : "")).join(" | ")}>`;
+  lines.push(`${inner}/** Fields this version of the package does not know yet. */`);
+  lines.push(`${inner}[field: string]: unknown;`);
+  return `{\n${lines.join("\n")}\n${indent}}`;
+}
+
+const props = schema.properties;
+const skip = new Set(["kind", "group", "fact_sources", "merged_into"]);
+const placeLines = [];
+for (const [name, child] of Object.entries(props)) {
+  if (skip.has(name)) continue;
+  const required = (schema.required ?? []).includes(name);
+  let t = type(child, "  ");
+  if (name === "status") t = t.replace(/ \| "merged"/, "");
+  placeLines.push(`${doc(child, "  ")}  ${key(name)}${required ? "" : "?"}: ${t};`);
+}
+placeLines.push(`${doc(props.kind, "  ")}  kind: Kind;`);
+placeLines.push(`${doc(props.group, "  ")}  group: Group;`);
+placeLines.push(`${doc(props.fact_sources, "  ")}  fact_sources: Record<string, FactSource>;`);
+placeLines.push("  /** Fields this version of the package does not know yet. */");
+placeLines.push("  [field: string]: unknown;");
+
+const kindList = kinds.kinds.map((k) => `  ${key(k.code)}: { label: ${JSON.stringify(k.label)}, group: ${JSON.stringify(k.group)} },`);
+const sources = ["osm", "feedback", "contributed", "owner", "community_report", "overture", "rule"];
+
+const out = `// Generated by scripts/generate-types.mjs from opencampingdb/data at ${ref}.
+// Do not edit by hand: run the script again.
+
+/** A kind code from schema/kinds.json. New kinds may arrive in a minor format, so any string is accepted. */
+export type Kind = ${kinds.kinds.map((k) => JSON.stringify(k.code)).join(" | ")}${OPEN};
+
+/** A group from schema/kinds.json. */
+export type Group = ${kinds.groups.map((g) => JSON.stringify(g)).join(" | ")}${OPEN};
+
+/** Where a value came from. Treat a source you do not know as not from OpenStreetMap. */
+export type FactSource = ${sources.map((s) => JSON.stringify(s)).join(" | ")}${OPEN};
+
+/** Every kind this version of the package knows, with its label and group. */
+export const KINDS: Readonly<Record<string, { readonly label: string; readonly group: string }>> = {
+${kindList.join("\n")}
+};
+
+/** The facts of a place. Every fact is optional: a missing fact means not known, never no. */
+export type Facts = ${type(props.facts, "")};
+
+/** One line of places.ndjson.gz. Fields the package does not know are kept as they came. */
+export interface Place {
+${placeLines.join("\n")}
+}
+`;
+
+await writeFile(new URL("../src/generated.ts", import.meta.url), out);
+console.log(`src/generated.ts written from ${ref}`);

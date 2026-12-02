@@ -1,0 +1,16 @@
+{
+  "format_version": 13,
+  "format_minor": 5,
+  "layout_version": 3,
+  "data_version": "20261201T000000Z-0000001",
+  "release": "data-20261201T000000Z",
+  "generated": "2026-12-01T00:00:00Z",
+  "places": { "file": "places.ndjson.gz", "url": "", "sha256": "", "bytes": 0, "count": 8 },
+  "merged": { "file": "merged.ndjson.gz", "url": "", "sha256": "", "bytes": 0, "count": 1 },
+  "reviews": { "file": "reviews.ndjson.gz", "url": "https://example.org/releases/data-20261201T000000Z/reviews.ndjson.gz", "sha256": "0000000000000000000000000000000000000000000000000000000000000000", "bytes": 10, "count": 0 },
+  "database": { "file": "ocdb.sqlite.gz", "url": "https://example.org/releases/data-20261201T000000Z/ocdb.sqlite.gz", "sha256": "0000000000000000000000000000000000000000000000000000000000000000", "bytes": 10, "unpacked_bytes": 100 },
+  "changesets": [],
+  "an_entry_from_a_later_minor": { "file": "later.ndjson.gz" },
+  "licence": "ODbL-1.0",
+  "attribution": "© OpenStreetMap contributors, Open Camping DB"
+}
