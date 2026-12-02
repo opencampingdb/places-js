@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ReleaseStorage } from "./storage.js";
@@ -23,7 +24,7 @@ export function nodeFileStorage(directory: string): ReleaseStorage {
     async write(key, bytes) {
       await mkdir(directory, { recursive: true });
       const target = path(key);
-      const temporary = `${target}.${process.pid}.${Date.now()}.tmp`;
+      const temporary = `${target}.${randomUUID()}.tmp`;
       try {
         await writeFile(temporary, bytes);
         await rename(temporary, target);

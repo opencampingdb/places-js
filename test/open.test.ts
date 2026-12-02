@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ATTRIBUTION, ATTRIBUTION_LINKS, OpenError, displayName, kindLabel, openPlaces } from "../src/index.js";
-import { ID, MANIFEST_URL, dataVersion, fakeServer, makeRelease } from "./helpers.js";
+import { ID, MANIFEST_URL, dataVersion, fakeServer, fixturePlaces, makeRelease } from "./helpers.js";
+
+/** Great circle distance, for checking near() against a plain search. */
+function distanceKm(lat1: number, lon1: number, lat2: number, lon2: number) {
+  const rad = Math.PI / 180;
+  const a = Math.sin(((lat2 - lat1) * rad) / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(((lon2 - lon1) * rad) / 2) ** 2;
+  return 2 * 6371.0088 * Math.asin(Math.min(1, Math.sqrt(a)));
+}
 
 async function openFixture() {
   const server = fakeServer();
@@ -160,6 +167,37 @@ describe("places near a point", () => {
       [ID.farAway],
     );
     assert.equal(places.near(-25, 140, { radiusKm: 3000 }).length, 8);
+  });
+
+  it("finds every place a brute-force search finds, near the poles and across the antimeridian", async () => {
+    const records: Record<string, unknown>[] = [];
+    let seed = 7;
+    const random = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+    for (let i = 0; i < 400; i++) {
+      records.push({ ...fixturePlaces()[0]!, id: `ocdb_01J0000000000000000000${String(i).padStart(4, "0")}`, location: { lat: random() * 180 - 90, lon: random() * 360 - 180 } });
+    }
+    const server = fakeServer();
+    server.publish(makeRelease({ places: records }));
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL });
+    const queries: Array<[number, number, number]> = [
+      [86.4, -134.3, 300],
+      [-89.9, 10, 500],
+      [0, 179.9, 2000],
+      [0, -179.9, 2000],
+      [-33.87, 151.21, 4723],
+      [60, 0, 5000],
+      [-70, 120, 8000],
+    ];
+    for (let i = 0; i < 200; i++) queries.push([random() * 180 - 90, random() * 360 - 180, random() * 6000]);
+    for (const [lat, lon, radiusKm] of queries) {
+      const expected = places
+        .all()
+        .filter((p) => distanceKm(lat, lon, p.location.lat, p.location.lon) <= radiusKm)
+        .map((p) => p.id)
+        .sort();
+      const found = places.near(lat, lon, { radiusKm, limit: 1000 }).map((f) => f.place.id).sort();
+      assert.deepEqual(found, expected, `near(${lat}, ${lon}, ${radiusKm})`);
+    }
   });
 
   it("rejects a point that is not on the earth", async () => {

@@ -43,10 +43,12 @@ export class Grid {
     let firstLon = 0;
     let lonSpan = LON_CELLS;
     if (dLon < 180) {
-      firstLon = lonCell(lon - dLon);
-      const lastLon = lonCell(lon + dLon);
-      // The cells run across the antimeridian when the last is left of the first.
-      lonSpan = Math.min(LON_CELLS, (lastLon >= firstLon ? lastLon - firstLon : lastLon + LON_CELLS - firstLon) + 1);
+      // Counted without wrapping, so a window that nearly circles the globe
+      // still spans all the cells it covers.
+      const from = Math.floor((lon - dLon + 180) / CELL);
+      const to = Math.floor((lon + dLon + 180) / CELL);
+      firstLon = ((from % LON_CELLS) + LON_CELLS) % LON_CELLS;
+      lonSpan = Math.min(LON_CELLS, to - from + 1);
     }
     for (let y = latCell(minLat); y <= latCell(maxLat); y++) {
       for (let i = 0; i < lonSpan; i++) {

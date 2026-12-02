@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { memoryStorage, openPlaces, type ReleaseStorage } from "../src/index.js";
+import { CHECK_INTERVAL_MS, memoryStorage, openPlaces, type ReleaseStorage } from "../src/index.js";
 import { ID, MANIFEST_URL, dataVersion, fakeServer, fixturePlaces, makeRelease } from "./helpers.js";
 
 /** Release 2: the named camp renamed and one place added. */
@@ -30,7 +30,7 @@ describe("checking for an update", () => {
     const { server, places } = await openRelease1();
     const next = server.publish(release2());
     const result = await places.update();
-    assert.deepEqual(result, { status: "updated", dataVersion: dataVersion(2) });
+    assert.deepEqual(result, { status: "updated", dataVersion: dataVersion(2), stored: true });
     assert.deepEqual(server.requests, [MANIFEST_URL, next.placesUrl, next.mergedUrl]);
     assert.equal(places.size, 9);
     assert.equal(places.get(ID.namedCamp)?.name, "Wattle Flat Camping Area");
@@ -60,9 +60,25 @@ describe("checking for an update", () => {
     assert.equal(places.size, 8);
 
     server.setOffline(true);
-    const reopened = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage });
+    const reopened = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage, update: false });
     assert.equal(reopened.dataVersion, dataVersion(1));
-    assert.equal(reopened.lastUpdate?.reason, "network");
+    assert.equal((await reopened.update()).reason, "network");
+  });
+
+  it("checks on open at most once an hour, and always on update()", async () => {
+    const storage = memoryStorage();
+    const { server } = await openRelease1(storage);
+    server.publish(release2());
+    const reopened = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage });
+    assert.deepEqual(server.requests, []);
+    assert.equal(reopened.lastUpdate, null);
+    assert.equal(reopened.dataVersion, dataVersion(1));
+    assert.equal((await reopened.update()).status, "updated");
+
+    await storage.write("last-check.json", new TextEncoder().encode(JSON.stringify({ checked_at: Date.now() - CHECK_INTERVAL_MS - 1 })));
+    server.publish(makeRelease({ n: 3 }));
+    const later = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage });
+    assert.equal(later.dataVersion, dataVersion(3));
   });
 
   it("keeps the open release when the network fails", async () => {
@@ -84,17 +100,27 @@ describe("checking for an update", () => {
     assert.equal(places.dataVersion, dataVersion(1));
   });
 
-  it("keeps the open release when the new one cannot be stored", async () => {
+  it("opens a new release that checks out but cannot be stored, and says it was not stored", async () => {
     const storage = memoryStorage();
-    const { server, places } = await openRelease1(storage);
+    const { server } = await openRelease1(storage);
     server.publish(release2());
     const failing: ReleaseStorage = { ...storage, write: async () => Promise.reject(new Error("disk full")) };
     const reopened = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage: failing, update: false });
     const result = await reopened.update();
-    assert.equal(result.status, "failed");
-    assert.equal(result.reason, "storage");
-    assert.equal(reopened.dataVersion, dataVersion(1));
-    assert.equal(places.dataVersion, dataVersion(1));
+    assert.deepEqual(result, { status: "updated", dataVersion: dataVersion(2), stored: false, message: "disk full" });
+    assert.equal(reopened.dataVersion, dataVersion(2));
+
+    const again = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage, update: false });
+    assert.equal(again.dataVersion, dataVersion(1));
+  });
+
+  it("opens the first download even when storage cannot write", async () => {
+    const server = fakeServer();
+    server.publish(makeRelease());
+    const failing: ReleaseStorage = { ...memoryStorage(), write: async () => Promise.reject(new Error("read-only")) };
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage: failing });
+    assert.equal(places.size, 8);
+    assert.deepEqual(places.lastUpdate, { status: "updated", dataVersion: dataVersion(1), stored: false, message: "read-only" });
   });
 
   it("shares one download between calls made at the same time", async () => {
@@ -135,6 +161,7 @@ describe("checking for an update", () => {
     const next = server.publish(release2());
     await places.update();
     const sha = (entry: unknown) => (entry as { sha256: string }).sha256;
+    keys.delete("last-check.json");
     assert.deepEqual([...keys].sort(), ["manifest.json", `merged-${sha(next.manifest.merged)}.ndjson.gz`, `places-${sha(next.manifest.places)}.ndjson.gz`].sort());
   });
 });

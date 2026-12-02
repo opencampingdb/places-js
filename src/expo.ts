@@ -2,7 +2,7 @@ import * as FileSystem from "expo-file-system";
 import { createExpoStorage, type ExpoFileSystem, type ExpoStorageOptions } from "./expo-storage.js";
 import type { ReleaseStorage } from "./storage.js";
 
-export type { ExpoStorageOptions } from "./expo-storage.js";
+export type { ExpoDirectory, ExpoStorageOptions } from "./expo-storage.js";
 
 /**
  * Storage in the app's document directory on iOS and Android, through

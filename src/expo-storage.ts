@@ -11,7 +11,7 @@ interface ExpoFile {
 }
 
 /** The parts of expo-file-system's `Directory` class this storage uses. */
-interface ExpoDirectory {
+export interface ExpoDirectory {
   readonly exists: boolean;
   create(options?: { intermediates?: boolean; idempotent?: boolean }): void;
 }
@@ -24,39 +24,63 @@ export interface ExpoFileSystem {
 }
 
 export interface ExpoStorageOptions {
-  /** The folder's name inside the app's document directory. Defaults to `opencampingdb`. */
-  folder?: string;
+  /**
+   * The directory to keep the folder in, such as `Paths.cache` from
+   * expo-file-system. Defaults to `Paths.document`, which the system never
+   * clears, so the data stays available offline. On iOS the document
+   * directory is backed up; the cache directory is not, but the system may
+   * clear it when space runs low.
+   */
+  directory?: ExpoDirectory | undefined;
+  /** The folder's name inside the directory. Defaults to `opencampingdb`. */
+  folder?: string | undefined;
 }
+
+const plainName = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
+let sequence = 0;
 
 export function createExpoStorage(fs: ExpoFileSystem, options: ExpoStorageOptions = {}): ReleaseStorage {
   const folder = options.folder ?? "opencampingdb";
-  const directory = () => new fs.Directory(fs.Paths.document, folder);
-  const file = (key: string) => {
-    if (!/^[A-Za-z0-9._-]+$/.test(key) || key.startsWith(".")) throw new TypeError(`expoFileStorage: ${key} is not a plain file name`);
-    return new fs.File(directory(), key);
+  if (!plainName.test(folder)) throw new TypeError(`expoFileStorage: ${folder} is not a plain folder name`);
+  const directory = () => new fs.Directory(options.directory ?? fs.Paths.document, folder);
+  const file = (name: string) => new fs.File(directory(), name);
+  const checked = (key: string) => {
+    if (!plainName.test(key)) throw new TypeError(`expoFileStorage: ${key} is not a plain file name`);
+    return key;
   };
+  // expo-file-system's move with overwrite deletes the target before it
+  // renames, so a run stopped between the two leaves only the new copy under
+  // its `.next` name. Reading falls back to it: it was complete before the
+  // move started, and every file is checked against the manifest anyway.
+  const next = (key: string) => file(`${key}.next`);
   return {
     async read(key) {
-      const f = file(key);
-      if (!f.exists) return null;
-      return new Uint8Array(await f.bytes());
+      for (const f of [file(checked(key)), next(key)]) {
+        if (f.exists) return new Uint8Array(await f.bytes());
+      }
+      return null;
     },
     async write(key, bytes) {
       const dir = directory();
       if (!dir.exists) dir.create({ intermediates: true, idempotent: true });
-      const temporary = file(`${key}.tmp`);
-      temporary.create({ overwrite: true });
+      const target = file(checked(key));
+      // A temporary name of its own for each write, so two writes never share one.
+      const temporary = file(`${key}.${Date.now()}-${++sequence}.tmp`);
       try {
+        temporary.create({ overwrite: true });
         await temporary.write(bytes);
-        await temporary.move(file(key), { overwrite: true });
+        const staged = next(key);
+        await temporary.move(staged, { overwrite: true });
+        await staged.move(target, { overwrite: true });
       } catch (error) {
         if (temporary.exists) temporary.delete();
         throw error;
       }
     },
     async remove(key) {
-      const f = file(key);
-      if (f.exists) f.delete();
+      for (const f of [file(checked(key)), next(key)]) {
+        if (f.exists) f.delete();
+      }
     },
   };
 }

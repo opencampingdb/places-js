@@ -76,18 +76,47 @@ describe("Expo storage", () => {
     server.publish(makeRelease());
     await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage: createExpoStorage(fs) });
     const stored = [...files.keys()].sort();
-    assert.equal(stored.length, 3);
+    assert.equal(stored.length, 4); // the manifest, two data files and the time of the last check
     assert.ok(stored.every((uri) => uri.startsWith("file:///document/opencampingdb/") && !uri.endsWith(".tmp")));
 
     server.publish(makeRelease({ n: 2, places: [] }));
     const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage: createExpoStorage(fs) });
+    assert.equal((await places.update()).status, "updated");
     assert.equal(places.size, 0);
-    assert.equal([...files.keys()].length, 3);
+    assert.equal([...files.keys()].length, 4);
 
     server.setOffline(true);
     const reopened = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage: createExpoStorage(fs) });
     assert.equal(reopened.info.source, "storage");
     assert.equal(reopened.size, 0);
+  });
+
+  it("keeps the last good copy when the app stops half way through replacing a file", async () => {
+    const { fs, files } = fakeExpo();
+    const server = fakeServer();
+    server.publish(makeRelease());
+    await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage: createExpoStorage(fs) });
+    // A move with overwrite removes the target first, then renames. Stop
+    // after the removal, as a killed app would.
+    const manifestUri = "file:///document/opencampingdb/manifest.json";
+    const staged = files.get(manifestUri)!;
+    files.delete(manifestUri);
+    files.set(`${manifestUri}.next`, staged);
+
+    server.setOffline(true);
+    const reopened = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage: createExpoStorage(fs) });
+    assert.equal(reopened.info.source, "storage");
+    assert.equal(reopened.size, 8);
+  });
+
+  it("uses the directory and folder it is given, and refuses a folder that is not a plain name", async () => {
+    const { fs, files } = fakeExpo();
+    const cache = new fs.Directory("file:///cache");
+    cache.create();
+    const storage = createExpoStorage(fs, { directory: cache, folder: "ocdb" });
+    await storage.write("manifest.json", new Uint8Array([1]));
+    assert.deepEqual([...files.keys()], ["file:///cache/ocdb/manifest.json"]);
+    assert.throws(() => createExpoStorage(fs, { folder: "../elsewhere" }), TypeError);
   });
 
   it("answers null for a key it does not hold, and removes quietly", async () => {

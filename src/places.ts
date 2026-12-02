@@ -1,7 +1,7 @@
 import type { Group, Kind, Place } from "./generated.js";
 import { ATTRIBUTION, displayName as displayNameOf, type DisplayName } from "./display.js";
 import { Grid, distanceKm } from "./grid.js";
-import { ReleaseError, builtInGunzip, parseManifest, readRelease, verify, type Gunzip, type LoadedRelease, type Manifest, type ManifestFile, type ReleaseProblem } from "./release.js";
+import { ReleaseError, builtInGunzip, decodeText, encodeText, parseManifest, readRelease, verify, type Gunzip, type LoadedRelease, type Manifest, type ManifestFile, type ReleaseProblem } from "./release.js";
 import { memoryStorage, type ReleaseStorage } from "./storage.js";
 
 /** Where the data repository publishes the newest release's manifest. */
@@ -20,32 +20,37 @@ export interface BundledRelease {
   /** The release's places.ndjson.gz. */
   places: Uint8Array;
   /** The release's merged.ndjson.gz, when its manifest lists one. */
-  merged?: Uint8Array;
+  merged?: Uint8Array | undefined;
 }
 
 export interface OpenOptions {
-  /** Where the release is kept between runs. Defaults to memory, which keeps nothing between runs. */
-  storage?: ReleaseStorage;
+  /**
+   * Where the release is kept between runs. Defaults to memory, which keeps
+   * nothing between runs. Open one `Places` per storage at a time.
+   */
+  storage?: ReleaseStorage | undefined;
   /** A release shipped with the app, or a function that loads one. Read when storage holds nothing newer. */
-  bundled?: BundledRelease | (() => Promise<BundledRelease>);
+  bundled?: BundledRelease | (() => Promise<BundledRelease>) | undefined;
   /**
    * Whether `openPlaces` checks for a newer release when it already has a
-   * copy. Defaults to true. With false, it makes no request unless it has no
-   * copy at all, and the app calls `update()` when it chooses.
+   * copy. Defaults to true, and then it checks at most once an hour
+   * (`CHECK_INTERVAL_MS`) and waits for the check. With false, it makes no
+   * request unless it has no copy at all, and the app calls `update()` when
+   * it chooses, for a start that never waits on the network.
    */
-  update?: boolean;
+  update?: boolean | undefined;
   /** Defaults to `DEFAULT_MANIFEST_URL`. */
-  manifestUrl?: string;
+  manifestUrl?: string | undefined;
   /** Defaults to `globalThis.fetch`. */
-  fetch?: FetchLike;
+  fetch?: FetchLike | undefined;
   /** Defaults to `DecompressionStream`. Pass one where that is missing, as in React Native. */
-  gunzip?: Gunzip;
+  gunzip?: Gunzip | undefined;
   /**
    * Changes a data file's url before it is fetched, for example to fetch
    * through your own server from a web page (GitHub's download links send no
    * CORS headers). The result must still be https.
    */
-  rewriteUrl?: (url: string) => string;
+  rewriteUrl?: (url: string) => string | undefined;
 }
 
 /** What `update()` did. */
@@ -62,7 +67,13 @@ export interface UpdateResult {
   dataVersion: string;
   /** Set when `status` is `failed`. */
   reason?: UpdateFailure;
-  /** What went wrong, when `status` is `failed` or `format_unsupported`. */
+  /**
+   * Set when `status` is `updated`: false when the new release is open but
+   * could not be stored (a full disk, say), so the next run starts from the
+   * older copy again. `message` says why.
+   */
+  stored?: boolean;
+  /** What went wrong, when `status` is `failed` or `format_unsupported`, or `stored` is false. */
   message?: string;
 }
 
@@ -76,13 +87,13 @@ export type UpdateFailure = "network" | "manifest" | "checksum" | "gunzip" | "pa
 
 export interface NearOptions {
   /** How far to look, in kilometres. Defaults to 25. */
-  radiusKm?: number;
+  radiusKm?: number | undefined;
   /** Only these kinds. */
-  kinds?: readonly Kind[];
+  kinds?: readonly Kind[] | undefined;
   /** Only these groups, such as `overnight` for places to stay. */
-  groups?: readonly Group[];
+  groups?: readonly Group[] | undefined;
   /** The most places to return, nearest first. Defaults to 50. */
-  limit?: number;
+  limit?: number | undefined;
 }
 
 export interface NearbyPlace {
@@ -127,9 +138,10 @@ export interface Places {
   /**
    * Fetch the manifest and, only when its `data_version` differs from the
    * open one, download, check, store and open the new release. Never throws.
-   * A call made while another runs gets the running one's result.
+   * A call made while another runs gets the running one's result, so the
+   * first call's `signal` also stops it for the others.
    */
-  update(options?: { signal?: AbortSignal }): Promise<UpdateResult>;
+  update(options?: { signal?: AbortSignal | undefined }): Promise<UpdateResult>;
 }
 
 /** Thrown by `openPlaces` when there is no copy to open and none could be downloaded. */
@@ -144,6 +156,10 @@ export class OpenError extends Error {
 }
 
 const MANIFEST_KEY = "manifest.json";
+const CHECKED_KEY = "last-check.json";
+
+/** `openPlaces` checks for a newer release at most this often (one hour, as the data repository asks). `update()` always checks. */
+export const CHECK_INTERVAL_MS = 60 * 60 * 1000;
 const placesKey = (manifest: Manifest) => `places-${manifest.places.sha256}.ndjson.gz`;
 const mergedKey = (manifest: Manifest) => (manifest.merged ? `merged-${manifest.merged.sha256}.ndjson.gz` : null);
 
@@ -203,38 +219,34 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
 
   function fileUrl(entry: ManifestFile): string {
     const url = rewrite(entry.url);
-    let parsed: URL;
-    try {
-      parsed = new URL(url);
-    } catch {
-      throw new ReleaseError("manifest", `${entry.file} has no valid url`);
-    }
-    if (parsed.protocol !== "https:") throw new ReleaseError("manifest", `${entry.file} url is not https`);
-    return parsed.href;
+    // Checked as text, not with URL, whose support varies across React Native versions.
+    if (typeof url !== "string" || !/^https:\/\/[^\s/?#]+[^\s]*$/i.test(url)) throw new ReleaseError("manifest", `${entry.file} url is not https`);
+    return url;
   }
 
-  /** The copy in storage, or null when there is none or it does not check out. */
-  async function fromStorage(): Promise<LoadedRelease | null> {
+  const textOf = (value: string | Uint8Array | object) => (value instanceof Uint8Array ? decodeText(value) : value);
+
+  /** The stored manifest, or null when there is none or it cannot be read. */
+  async function storedManifest(): Promise<Manifest | null> {
     try {
       const stored = await storage.read(MANIFEST_KEY);
-      if (!stored) return null;
-      const manifest = parseManifest(new TextDecoder().decode(stored));
-      const placesGz = await storage.read(placesKey(manifest));
-      const key = mergedKey(manifest);
-      const mergedGz = key ? await storage.read(key) : null;
-      if (!placesGz) return null;
-      return await readRelease(manifest, placesGz, mergedGz, gunzip!);
+      return stored ? parseManifest(decodeText(stored)) : null;
     } catch {
       return null;
     }
   }
 
-  async function fromBundle(): Promise<LoadedRelease | null> {
-    if (!options.bundled) return null;
-    const bundle = typeof options.bundled === "function" ? await options.bundled() : options.bundled;
-    const raw = bundle.manifest instanceof Uint8Array ? new TextDecoder().decode(bundle.manifest) : bundle.manifest;
-    const manifest = parseManifest(raw);
-    return readRelease(manifest, bundle.places, bundle.merged ?? null, gunzip!);
+  /** The stored release, or null when a file is missing or does not check out. */
+  async function readStored(manifest: Manifest): Promise<LoadedRelease | null> {
+    try {
+      const placesGz = await storage.read(placesKey(manifest));
+      if (!placesGz) return null;
+      const key = mergedKey(manifest);
+      const mergedGz = key ? await storage.read(key) : null;
+      return await readRelease(manifest, placesGz, mergedGz, gunzip!);
+    } catch {
+      return null;
+    }
   }
 
   /** Downloads, checks and reads a release, without storing it. */
@@ -252,13 +264,7 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
 
   /** Stores a checked release: data files first, the manifest last, then the old files go. */
   async function store(manifest: Manifest, manifestBytes: Uint8Array, placesGz: Uint8Array, mergedGz: Uint8Array | null) {
-    let previous: Manifest | null = null;
-    try {
-      const stored = await storage.read(MANIFEST_KEY);
-      if (stored) previous = parseManifest(new TextDecoder().decode(stored));
-    } catch {
-      previous = null;
-    }
+    const previous = await storedManifest();
     await storage.write(placesKey(manifest), placesGz);
     const key = mergedKey(manifest);
     if (key && mergedGz) await storage.write(key, mergedGz);
@@ -277,18 +283,30 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
     }
   }
 
+  /** When the manifest was last fetched, from storage, or 0. */
+  async function lastChecked(): Promise<number> {
+    try {
+      const bytes = await storage.read(CHECKED_KEY);
+      const value = bytes ? (JSON.parse(decodeText(bytes)) as { checked_at?: unknown }).checked_at : undefined;
+      return typeof value === "number" && Number.isFinite(value) ? value : 0;
+    } catch {
+      return 0;
+    }
+  }
+
   const failed = (reason: UpdateFailure, error: unknown): { reason: UpdateFailure; message: string } => ({ reason, message: message(error) });
   const reasonOf = (problem: ReleaseProblem): UpdateFailure => (problem === "format" ? "manifest" : problem);
 
   /**
    * Fetches the manifest and, when its data_version is not `current`, the
-   * release. Answers what happened, never throws.
+   * release. Answers what happened, never throws. A release that checks out
+   * but cannot be stored is still answered `updated`, with `storageError`.
    */
   async function fetchLatest(current: string | null, signal?: AbortSignal): Promise<
     | { status: "up_to_date" }
     | { status: "format_unsupported"; message: string }
     | { status: "failed"; reason: UpdateFailure; message: string }
-    | { status: "updated"; release: LoadedRelease }
+    | { status: "updated"; release: LoadedRelease; storageError?: string }
   > {
     let manifestBytes: Uint8Array;
     try {
@@ -296,9 +314,14 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
     } catch (error) {
       return { status: "failed", ...failed("network", error) };
     }
+    try {
+      await storage.write(CHECKED_KEY, encodeText(JSON.stringify({ checked_at: Date.now() })));
+    } catch {
+      // Without it the next open checks again, which is harmless.
+    }
     let manifest: Manifest;
     try {
-      manifest = parseManifest(new TextDecoder().decode(manifestBytes));
+      manifest = parseManifest(decodeText(manifestBytes));
     } catch (error) {
       if (error instanceof ReleaseError && error.problem === "format") return { status: "format_unsupported", message: error.message };
       return { status: "failed", ...failed("manifest", error) };
@@ -314,28 +337,58 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
     try {
       await store(manifest, manifestBytes, downloaded.placesGz, downloaded.mergedGz);
     } catch (error) {
-      return { status: "failed", ...failed("storage", error) };
+      return { status: "updated", release: downloaded.release, storageError: message(error) };
     }
     return { status: "updated", release: downloaded.release };
   }
 
-  // The newer of the stored and bundled copies.
-  const stored = await fromStorage();
-  let bundled: LoadedRelease | null = null;
-  let bundleError: unknown = null;
-  try {
-    bundled = await fromBundle();
-  } catch (error) {
-    bundleError = error;
-  }
-  let open: Open | null = null;
-  if (stored && (!bundled || generatedTime(stored.manifest) >= generatedTime(bundled.manifest))) open = index(stored, "storage");
-  else if (bundled) open = index(bundled, "bundled");
+  const updatedResult = (dataVersion: string, storageError: string | undefined): UpdateResult =>
+    storageError === undefined ? { status: "updated", dataVersion, stored: true } : { status: "updated", dataVersion, stored: false, message: storageError };
 
+  // The newer of the stored and bundled copies, by their manifests' `generated`
+  // time. Only that one is read; the other is read only if it fails.
+  type Candidate = { manifest: Manifest; source: "storage" | "bundled"; read: () => Promise<LoadedRelease | null> };
+  const candidates: Candidate[] = [];
+  let bundleError: unknown = null;
+  const storedM = await storedManifest();
+  if (storedM) candidates.push({ manifest: storedM, source: "storage", read: () => readStored(storedM) });
+  if (options.bundled) {
+    try {
+      const bundle = typeof options.bundled === "function" ? await options.bundled() : options.bundled;
+      const bundleManifest = parseManifest(textOf(bundle.manifest));
+      candidates.push({
+        manifest: bundleManifest,
+        source: "bundled",
+        read: async () => {
+          try {
+            return await readRelease(bundleManifest, bundle.places, bundle.merged ?? null, gunzip!);
+          } catch (error) {
+            bundleError = error;
+            return null;
+          }
+        },
+      });
+    } catch (error) {
+      bundleError = error;
+    }
+  }
+  candidates.sort((a, b) => generatedTime(b.manifest) - generatedTime(a.manifest) || (a.source === "storage" ? -1 : 1));
+  let open: Open | null = null;
+  for (const candidate of candidates) {
+    const release = await candidate.read();
+    if (release) {
+      open = index(release, candidate.source);
+      break;
+    }
+  }
+
+  let lastUpdate: UpdateResult | null = null;
   if (!open) {
     const result = await fetchLatest(null);
-    if (result.status === "updated") open = index(result.release, "download");
-    else if (result.status === "format_unsupported") throw new OpenError("format_unsupported", result.message);
+    if (result.status === "updated") {
+      open = index(result.release, "download");
+      lastUpdate = updatedResult(result.release.manifest.data_version, result.storageError);
+    } else if (result.status === "format_unsupported") throw new OpenError("format_unsupported", result.message);
     else if (result.status === "failed") {
       const extra = bundleError ? ` (the bundled copy could not be read: ${message(bundleError)})` : "";
       throw new OpenError(result.reason, `no copy to open and the download failed: ${result.message}${extra}`);
@@ -344,13 +397,13 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
 
   let current: Open = open;
   let running: Promise<UpdateResult> | null = null;
-  let lastUpdate: UpdateResult | null = null;
 
   async function runUpdate(signal?: AbortSignal): Promise<UpdateResult> {
     const result = await fetchLatest(current.release.manifest.data_version, signal);
     if (result.status === "updated") current = index(result.release, "download");
     const dataVersion = current.release.manifest.data_version;
-    if (result.status === "updated" || result.status === "up_to_date") lastUpdate = { status: result.status, dataVersion };
+    if (result.status === "updated") lastUpdate = updatedResult(dataVersion, result.storageError);
+    else if (result.status === "up_to_date") lastUpdate = { status: "up_to_date", dataVersion };
     else if (result.status === "format_unsupported") lastUpdate = { status: "format_unsupported", dataVersion, message: result.message };
     else lastUpdate = { status: "failed", dataVersion, reason: result.reason, message: result.message };
     return lastUpdate;
@@ -422,6 +475,6 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
     },
   };
 
-  if (open.source !== "download" && options.update !== false) await places.update();
+  if (open.source !== "download" && options.update !== false && Date.now() - (await lastChecked()) >= CHECK_INTERVAL_MS) await places.update();
   return places;
 }

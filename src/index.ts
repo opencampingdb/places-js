@@ -1,4 +1,4 @@
-export { openPlaces, OpenError, DEFAULT_MANIFEST_URL } from "./places.js";
+export { openPlaces, OpenError, CHECK_INTERVAL_MS, DEFAULT_MANIFEST_URL } from "./places.js";
 export type { BundledRelease, FetchLike, NearOptions, NearbyPlace, OpenOptions, Places, ReleaseInfo, UpdateFailure, UpdateResult } from "./places.js";
 export { ATTRIBUTION, ATTRIBUTION_LINKS, displayName, kindLabel } from "./display.js";
 export type { DisplayName } from "./display.js";

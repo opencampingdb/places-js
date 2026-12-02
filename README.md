@@ -32,7 +32,7 @@ Releases are published on GitHub only, at `https://github.com/opencampingdb/data
 
 - Pass a `storage`, so the release is kept between runs and an update failure never empties the app.
 - Ship a copy of a release inside your app and pass it as `bundled`, so the first launch works with no network.
-- Check for updates at most once an hour; once a day is plenty.
+- Check for updates at most once an hour; once a day is plenty. `openPlaces` keeps to the hour by itself, and `update()` checks whenever you call it.
 
 ## Attribution
 
@@ -54,7 +54,7 @@ Opens the newest release it can: the copy in `storage` or the `bundled` copy, wh
 | --- | --- | --- |
 | `storage` | `memoryStorage()` | Where the release is kept between runs. See [Storage](#storage). |
 | `bundled` | none | A release shipped with the app: `{ manifest, places, merged }`, the bytes of `manifest.json`, `places.ndjson.gz` and `merged.ndjson.gz`, or a function that loads them. |
-| `update` | `true` | Whether opening also checks for a newer release when there is already a copy. With `false`, nothing is fetched unless there is no copy at all. |
+| `update` | `true` | Whether opening also checks for a newer release when there is already a copy. It checks at most once an hour (`CHECK_INTERVAL_MS`) and waits for the check. With `false`, nothing is fetched unless there is no copy at all: open at once, then call `update()` yourself. |
 | `fetch` | `globalThis.fetch` | Must follow redirects. |
 | `gunzip` | `DecompressionStream` | Pass one where the runtime has none, as in React Native. |
 | `manifestUrl` | the latest release's manifest | |
@@ -66,7 +66,7 @@ Every file is checked against the manifest's `bytes` and `sha256` before it is u
 
 | | |
 | --- | --- |
-| `update({ signal }?)` | Fetches the manifest and, only when its `data_version` differs from the open one, downloads, checks, stores and opens the new release. Never throws. Answers `{ status, dataVersion, reason?, message? }`, where `status` is `up_to_date`, `updated`, `format_unsupported` or `failed`, and `reason` is `network`, `manifest`, `checksum`, `gunzip`, `parse` or `storage`. In every case but `updated` the open release stays as it was. |
+| `update({ signal }?)` | Fetches the manifest and, only when its `data_version` differs from the open one, downloads, checks, stores and opens the new release. Never throws. Answers `{ status, dataVersion, reason?, stored?, message? }`, where `status` is `up_to_date`, `updated`, `format_unsupported` or `failed`, and `reason` is `network`, `manifest`, `checksum`, `gunzip` or `parse`. In every case but `updated` the open release stays as it was. `stored: false` means the new release is open but could not be stored, for example on a full disk. Calls made while one runs share it, including its `signal`. |
 | `lastUpdate` | The result of the last `update()`, including the one `openPlaces` ran. |
 | `get(id)` | The place with this id. A merged id leads to the place it was merged into. `undefined` when the id was removed. |
 | `resolveId(id)` | The id a stored id points at now (itself, or the place it was merged into), or `undefined`. Use it to move a saved favourite or note. |
@@ -86,9 +86,9 @@ A storage keeps a few files by name: `read(key)`, `write(key, bytes)` and `remov
 
 - `memoryStorage()` from `@opencampingdb/places`: keeps nothing between runs.
 - `nodeFileStorage(directory)` from `@opencampingdb/places/node`: a folder on disk.
-- `expoFileStorage({ folder? })` from `@opencampingdb/places/expo`: the app's document directory, through expo-file-system.
+- `expoFileStorage({ directory?, folder? })` from `@opencampingdb/places/expo`: a folder in the app's document directory, through expo-file-system. The system never clears the document directory, but iOS backs it up; pass `directory: Paths.cache` to keep the data out of backups, at the cost of the system clearing it when space runs low.
 
-Write your own for any other place, such as IndexedDB in a browser.
+Write your own for any other place, such as IndexedDB in a browser. Open one `Places` per storage at a time.
 
 ### React Native and Expo
 

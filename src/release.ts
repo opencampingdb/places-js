@@ -125,6 +125,16 @@ export async function gunzipWith(gunzip: Gunzip, bytes: Uint8Array, file: string
 
 type Decode = (bytes: Uint8Array) => string;
 
+/** UTF-8 bytes as text, with or without a TextDecoder in the runtime. */
+export function decodeText(bytes: Uint8Array): string {
+  return utf8Decoder()(bytes);
+}
+
+/** Text as UTF-8 bytes. TextEncoder is in every runtime the package supports. */
+export function encodeText(text: string): Uint8Array {
+  return new TextEncoder().encode(text);
+}
+
 /** TextDecoder where there is one, else a plain UTF-8 decoder. */
 function utf8Decoder(): Decode {
   if (typeof TextDecoder === "function") {
