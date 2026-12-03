@@ -29,7 +29,9 @@
         {
           "locationWhenInUsePermission": "Shows the places near you."
         }
-      ]
+      ],
+      "expo-sqlite",
+      "expo-asset"
     ]
   }
 }

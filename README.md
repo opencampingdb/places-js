@@ -4,13 +4,25 @@ Read [Open Camping DB](https://github.com/opencampingdb/data) releases in Node, 
 
 TypeScript types are included. The package has no runtime dependencies.
 
+## Which backend to use
+
+A release comes two ways, and the package reads either through the same `openPlaces` and `Places` calls:
+
+| Platform | Backend | Why |
+| --- | --- | --- |
+| iOS and Android (Expo) | SQLite: `sqlite: expoSqliteDatabase(...)` from `@opencampingdb/places/expo-sqlite` | Opens the release's database (`ocdb.sqlite.gz`) at once, with no unpacking or parsing, and answers each call with SQL. Updates apply the release's changesets, usually a few kilobytes. See [SQLite on iOS and Android](#sqlite-on-ios-and-android). |
+| Node | NDJSON, with `nodeFileStorage` | Reads `places.ndjson.gz` into memory: quick in Node, and nothing to install. |
+| Browsers | NDJSON, with your own storage | The same, through your own server (see [In a browser](#in-a-browser)). |
+
+The NDJSON backend also works in React Native, but there it unpacks and parses the whole release in JavaScript on every launch, which takes many seconds under Hermes. Use the SQLite backend on phones.
+
 ## Install
 
 ```sh
 npm install @opencampingdb/places
 ```
 
-Node 20 or later, a current browser, or React Native (see [React Native and Expo](#react-native-and-expo)).
+Node 20 or later, a current browser, or React Native (see [Which backend to use](#which-backend-to-use)).
 
 ## Quickstart
 
@@ -49,7 +61,7 @@ Every screen that shows Open Camping DB data, including a map, a list or a place
 
 ### `openPlaces(options?): Promise<Places>`
 
-Opens the newest copy it has, the one in `storage` or the `bundled` one, whichever is newer, and answers at once. It then checks GitHub for a release with a different `data_version` without making you wait, swaps the new release in when it has been checked and stored, and calls `onUpdate`. With no copy at all it downloads the latest release and waits for it, and throws `OpenError` (with a `reason`) if it cannot.
+Opens the newest copy it has, the one in `storage` or the `bundled` one, whichever is newer (the stored one when either's time cannot be read), and answers at once. It then checks GitHub for a newer release without making you wait, swaps the new release in when it has been checked and stored, and calls `onUpdate`. With no copy at all it downloads the latest release and waits for it, and throws `OpenError` (with a `reason`) if it cannot.
 
 | Option | Default | |
 | --- | --- | --- |
@@ -60,16 +72,17 @@ Opens the newest copy it has, the one in `storage` or the `bundled` one, whichev
 | `fetch` | `globalThis.fetch` | Must follow redirects. |
 | `gunzip` | `DecompressionStream` | Pass one where the runtime has none, as in React Native. |
 | `sha256` | `crypto.subtle`, else plain JavaScript | A SHA-256 digest that takes the bytes and gives the 32 digest bytes. Pass a native one in React Native: see below. |
-| `manifestUrl` | the latest release's manifest | |
-| `rewriteUrl` | none | Changes each data file's url before it is fetched, for example to go through your own server. |
+| `manifestUrl` | the latest release's manifest | Must be https: anything else throws a `TypeError`. |
+| `rewriteUrl` | none | Changes each data file's url before it is fetched, for example to go through your own server. The manifest's own url for the file is checked first. |
+| `sqlite` | none | Read the release's SQLite database through this host instead of its NDJSON files: see [SQLite on iOS and Android](#sqlite-on-ios-and-android). `storage`, `bundled`, `gunzip` and `sha256` are not used with it. |
 
-Every file is checked against the manifest's `bytes` and `sha256` before it is used, from a download, from storage and from the bundled copy. A release whose `format_version` is newer than the package reads (`SUPPORTED_FORMAT_VERSION`, 13) is refused and the last good copy stays open. Fields, facts, kinds and manifest entries the package does not know are kept as they came and otherwise ignored.
+Every file is checked against the manifest's `bytes` and `sha256` before it is used, from a download, from storage and from the bundled copy. A data file or changeset is fetched only from the release downloads the manifest's places file or database is in: its url must be https, on the same host, under that url's path less its last two parts (on GitHub, `https://github.com/<owner>/<repo>/releases/download/`), with no `..` or `%2e`. A manifest whose other data file is elsewhere fails with `manifest`, and a changeset elsewhere is ignored. This check stops a single stray entry in a manifest. Trust in the manifest as a whole rests on its own https url. A release whose `format_version` is newer than the package reads (`SUPPORTED_FORMAT_VERSION`, 13) is refused and the last good copy stays open. Fields, facts, kinds and manifest entries the package does not know are kept as they came and otherwise ignored.
 
 ### `Places`
 
 | | |
 | --- | --- |
-| `update({ signal }?)` | Fetches the manifest and, only when its `data_version` differs from the open one, downloads, checks, stores and opens the new release. Never throws. Answers `{ status, dataVersion, reason?, stored?, message? }`, where `status` is `up_to_date`, `updated`, `format_unsupported` or `failed`, and `reason` is `network`, `manifest`, `checksum`, `gunzip` or `parse`. In every case but `updated` the open release stays as it was. `stored: false` means the new release is open but could not be stored, for example on a full disk. Calls made while one runs share it, including its `signal`; the check `openPlaces` starts has none, so a call made while it runs cannot stop it. |
+| `update({ signal }?)` | Fetches the manifest and, only when it names a newer release than the open one, downloads, checks, stores and opens it. Never throws. Answers `{ status, dataVersion, reason?, stored?, message? }`, where `status` is `up_to_date`, `updated`, `older_release`, `format_unsupported` or `failed`, and `reason` is `network`, `manifest`, `checksum`, `gunzip` or `parse`. In every case but `updated` the open release stays as it was. `older_release` means the manifest names a release made before the open one (a stale or re-pointed manifest, or an app whose bundled copy is newer than the latest release): nothing is downloaded, so the app never moves back. A release's time is the commit time its `data_version` starts with (`<yyyymmdd>T<hhmmss>Z-<short sha>`), else its `generated` time. A time that cannot be read, or that is more than a day ahead of the device's clock, is never taken as older or newer: it never refuses an update, and never passes over a stored copy for a bundled one. `stored: false` means the new release is open but could not be stored, for example on a full disk. Calls made while one runs share it, including its `signal`; the check `openPlaces` starts has none, so a call made while it runs cannot stop it. |
 | `lastUpdate` | The result of the last finished check, including the download `openPlaces` waited for and the check it started, or `null` before one finishes. |
 | `get(id)` | The place with this id. A merged id leads to the place it was merged into. `undefined` when the id was removed. |
 | `resolveId(id)` | The id a stored id points at now (itself, or the place it was merged into), or `undefined`. Use it to move a saved favourite or note. |
@@ -93,9 +106,9 @@ A storage keeps a few files by name: `read(key)`, `write(key, bytes)` and `remov
 
 Write your own for any other place, such as IndexedDB in a browser. Open one `Places` per storage at a time.
 
-### React Native and Expo
+### React Native and Expo, NDJSON
 
-Install expo-file-system (Expo SDK 58 or later) for the Expo storage. It is an optional peer dependency and only `@opencampingdb/places/expo` loads it.
+On phones, prefer [SQLite](#sqlite-on-ios-and-android). To read the NDJSON files instead, install expo-file-system (Expo SDK 58) for the Expo storage. It is an optional peer dependency and only `@opencampingdb/places/expo` loads it.
 
 ```sh
 npx expo install expo-file-system
@@ -126,7 +139,44 @@ const places = await openPlaces({
 });
 ```
 
-[`examples/expo`](examples/expo) is a small working app: places near you, a place page with the attribution, offline use, and one report through the feedback SDK.
+[`examples/expo`](examples/expo) is a small working app on the SQLite backend: places near you, a place page with the attribution, offline use, and one report through the feedback SDK.
+
+### SQLite on iOS and Android
+
+Install the Expo modules (Expo SDK 58) and fflate:
+
+```sh
+npx expo install expo-sqlite expo-file-system expo-asset
+npm install fflate
+```
+
+```ts
+import { Gunzip } from "fflate";
+import { openPlaces } from "@opencampingdb/places";
+import { expoSqliteDatabase } from "@opencampingdb/places/expo-sqlite";
+
+const places = await openPlaces({
+  sqlite: expoSqliteDatabase({
+    gunzip: Gunzip,
+    bundled: { manifest: require("./assets/ocdb/manifest.json"), database: require("./assets/ocdb/ocdb.db") },
+  }),
+  onUpdate: (result) => {
+    if (result.status === "updated") showPlacesAgain();
+  },
+});
+```
+
+- **Ship a copy.** `bundled` is the release's `manifest.json` and its `ocdb.sqlite.gz` unpacked, as an asset. The first launch copies it into the app's folder and opens it with no network. It ships inside your app, so it is not checked against a SHA-256 (the manifest has one only for the gzipped file), but its `release` row is: a format or layout the package does not read is refused. [`examples/expo/scripts/bundle-release.mjs`](examples/expo/scripts/bundle-release.mjs) downloads and checks the latest one before a build. Without `bundled`, the first launch downloads the whole database and waits for it.
+- **Every later launch** opens the copy in the folder at once and checks for a newer release afterwards, as the NDJSON backend does. A stored database that does not open is tried a second time. When it still does not for a reason that may pass, such as being locked, the bundled copy opens for this launch, but the stored file is kept and stays named, so the next launch tries it again, until an update moves to a release newer than that file. While another copy is open, a manifest that offers nothing newer than the stored file (`database.json` records its release; a pointer from an earlier version that does not holds nothing back) answers `older_release` and is not taken. With no copy open, the manifest's release is downloaded. A stored file that is not a database SQLite can read, or holds no `release` row, is let go at once: the bundled copy is named in its place and the file removed. Tidying never removes the file `database.json` names.
+- **Updates.** When the manifest lists a path of changesets from the open release, the package downloads and checks each one, copies the open database natively and applies them all to the copy in one transaction on a connection of its own, then checks the copy holds the manifest's release. Otherwise, or when the changesets do not apply, it downloads the whole database, checks it against the manifest's `bytes` and `sha256`, and unpacks it to a new file. Either way the new file is swapped in only once it checks out: the open database is never written while the app reads it, and stays the last good copy until the new one is named in the folder. So an update needs room for a second copy (about 150 MB) for a moment. A whole database that checks out against the manifest but does not hold its release, or holds one of a format or layout the package does not read, is answered `failed` with `parse` or `format_unsupported`, and is not downloaded again until the manifest changes or an upgrade of the package reads more formats or layouts. A download that stopped short is tried again on the next check.
+- **Conflicts.** expo-sqlite applies changesets by replacing a row that conflicts rather than stopping, so the package relies on the copy being exactly the release it says, and checks the release afterwards. Treat the database as read only.
+- **Native where Expo has it.** Downloads, the SHA-256 check (`File.digest`) and SQLite run natively. Expo has no native gunzip, so `gunzip` (fflate's streaming `Gunzip`) unpacks the database in JavaScript, 256 KB of compressed data at a time between native file reads, so the app keeps running while it works.
+- **Layouts.** The package reads database layouts 3 and 4 (`SUPPORTED_LAYOUT_VERSIONS`). A release of another layout, or of a newer `format_version`, is answered `format_unsupported` and the last good copy stays open. On layout 4, `near` reads the `places_cells` grid; on layout 3 the `places (lat, lon)` index. Both finish with the exact distance.
+- **Full-text search** (the layout 4 `places_search` table) is not exposed: the NDJSON backend cannot answer it the same way. Open the database yourself if you need it.
+- `all()` reads and parses every place on its first call, which is slow on a phone. Use `near` and `get`.
+- The folder defaults to `opencampingdb-sqlite` in the document directory, which the system never clears but iOS backs up. Pass `directory: Paths.cache` to keep the database out of backups, at the cost of the system clearing it when space runs low (the next launch then copies the bundled database again). Open one `Places` per folder at a time: opening tidies away files another open left behind.
+
+For another platform or SQLite library, write a `SqliteHost`: a folder of files plus `open`, `applyChangesets`, `copy`, `download`, `check`, `gunzip` and `list`. `src/expo-sqlite-host.ts` is one, and `test/sqlite-helpers.ts` has one over `node:sqlite`.
 
 ### In a browser
 

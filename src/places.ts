@@ -1,8 +1,27 @@
 import type { Group, Kind, Place } from "./generated.js";
 import { ATTRIBUTION, displayName as displayNameOf, type DisplayName } from "./display.js";
 import { Grid, distanceKm } from "./grid.js";
-import { ReleaseError, builtInGunzip, decodeText, encodeText, parseManifest, readRelease, verify, type Gunzip, type LoadedRelease, type Manifest, type ManifestFile, type Readers, type ReleaseProblem } from "./release.js";
+import {
+  ReleaseError,
+  builtInGunzip,
+  decodeText,
+  downloadsOf,
+  encodeText,
+  isOlderRelease,
+  parseManifest,
+  readRelease,
+  underDownloads,
+  verify,
+  type Downloads,
+  type Gunzip,
+  type LoadedRelease,
+  type Manifest,
+  type ManifestFile,
+  type Readers,
+  type ReleaseProblem,
+} from "./release.js";
 import type { Sha256 } from "./sha256.js";
+import { openSqlitePlaces, type SqliteHost } from "./sqlite.js";
 import { memoryStorage, type ReleaseStorage } from "./storage.js";
 
 /** Where the data repository publishes the newest release's manifest. */
@@ -50,7 +69,7 @@ export interface OpenOptions {
    * it is in `lastUpdate`.
    */
   onUpdate?: ((result: UpdateResult) => void | Promise<void>) | undefined;
-  /** Defaults to `DEFAULT_MANIFEST_URL`. */
+  /** Defaults to `DEFAULT_MANIFEST_URL`. Must be https. */
   manifestUrl?: string | undefined;
   /** Defaults to `globalThis.fetch`. */
   fetch?: FetchLike | undefined;
@@ -66,21 +85,35 @@ export interface OpenOptions {
   /**
    * Changes a data file's url before it is fetched, for example to fetch
    * through your own server from a web page (GitHub's download links send no
-   * CORS headers). The result must still be https.
+   * CORS headers). The result must still be https. The manifest's own url
+   * for the file is checked first: it must be under the release downloads
+   * its places file or database is in (see `UpdateResult`).
    */
   rewriteUrl?: (url: string) => string | undefined;
+  /**
+   * Read the release's SQLite database (`ocdb.sqlite.gz`) instead of its
+   * NDJSON files, through this host, such as `expoSqliteDatabase()` from
+   * `@opencampingdb/places/expo-sqlite`. The database opens at once with no
+   * unpacking or parsing, and updates apply the release's changesets when
+   * the manifest offers a path. The host keeps the files and the bundled
+   * copy, so `storage`, `bundled`, `gunzip` and `sha256` are not used with it.
+   */
+  sqlite?: SqliteHost | undefined;
 }
 
 /** What `update()` did. */
 export interface UpdateResult {
   /**
    * `up_to_date`: the manifest's `data_version` is the one already open, so
-   * nothing was downloaded. `updated`: a new release was checked, stored and
-   * opened. `format_unsupported`: the manifest's `format_version` is newer
-   * than this package reads, so the last good copy stays open. `failed`:
+   * nothing was downloaded. `older_release`: the manifest names a release
+   * made before the open one (an older release marked latest), so nothing
+   * was downloaded and the open copy stays. `updated`: a new release was
+   * checked, stored and opened. `format_unsupported`: the manifest's `format_version` is newer
+   * than this package reads, or, with the SQLite backend, its database's
+   * `layout_version` is not one it reads, so the last good copy stays open. `failed`:
    * see `reason`; the last good copy stays open.
    */
-  status: "up_to_date" | "updated" | "format_unsupported" | "failed";
+  status: "up_to_date" | "updated" | "older_release" | "format_unsupported" | "failed";
   /** The release open after the call. */
   dataVersion: string;
   /** Set when `status` is `failed`. */
@@ -91,7 +124,11 @@ export interface UpdateResult {
    * older copy again. `message` says why.
    */
   stored?: boolean;
-  /** What went wrong, when `status` is `failed` or `format_unsupported`, or `stored` is false. */
+  /**
+   * What went wrong, when `status` is `failed` or `format_unsupported`, or
+   * `stored` is false. With the SQLite backend it also says when changesets
+   * did not apply and the whole database was downloaded instead.
+   */
   message?: string;
 }
 
@@ -141,7 +178,11 @@ export interface Places {
   readonly attribution: string;
   /** How many places the release holds. */
   readonly size: number;
-  /** Every place, in release order. */
+  /**
+   * Every place, in release order (by id with the SQLite backend, which
+   * reads and parses them all on the first call: use `near` and `get` where
+   * you can).
+   */
   all(): readonly Place[];
   /** The place with this id, following a merged id to the place it became. Undefined when the id was removed. */
   get(id: string): Place | undefined;
@@ -154,8 +195,8 @@ export interface Places {
   /** The result of the last finished check, including the download `openPlaces` waited for and the check it started, or null before one finishes. */
   readonly lastUpdate: UpdateResult | null;
   /**
-   * Fetch the manifest and, only when its `data_version` differs from the
-   * open one, download, check, store and open the new release. Never throws.
+   * Fetch the manifest and, only when it names a release newer than the
+   * open one, download, check, store and open it. Never throws.
    * A call made while another runs gets the running one's result, so the
    * first call's `signal` also stops it for the others. The check
    * `openPlaces` starts has no signal: a call made while it runs cannot stop
@@ -200,10 +241,73 @@ function index(release: LoadedRelease, source: ReleaseInfo["source"]): Open {
   return { release, source, byId, grid: new Grid(release.places) };
 }
 
-const generatedTime = (manifest: Manifest) => {
-  const time = manifest.generated ? Date.parse(manifest.generated) : NaN;
-  return Number.isNaN(time) ? -Infinity : time;
-};
+/** When the manifest was last fetched, from storage, or 0. */
+export async function readLastChecked(storage: ReleaseStorage): Promise<number> {
+  try {
+    const bytes = await storage.read(CHECKED_KEY);
+    const value = bytes ? (JSON.parse(decodeText(bytes)) as { checked_at?: unknown }).checked_at : undefined;
+    return typeof value === "number" && Number.isFinite(value) ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Notes that a check has finished. */
+export async function markChecked(storage: ReleaseStorage): Promise<void> {
+  try {
+    await storage.write(CHECKED_KEY, encodeText(JSON.stringify({ checked_at: Date.now() })));
+  } catch {
+    // Without it the next open checks again, which is harmless.
+  }
+}
+
+/** Checks `near`'s arguments and fills in its defaults. */
+export function nearArgs(lat: number, lon: number, options: NearOptions) {
+  if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180) {
+    throw new RangeError("near: lat must be between -90 and 90 and lon between -180 and 180");
+  }
+  const radiusKm = options.radiusKm ?? 25;
+  const limit = options.limit ?? 50;
+  if (!(radiusKm >= 0) || !Number.isFinite(radiusKm)) throw new RangeError("near: radiusKm must be a number 0 or more");
+  if (!Number.isInteger(limit) || limit < 0) throw new RangeError("near: limit must be a whole number 0 or more");
+  const kinds = options.kinds ? new Set<string>(options.kinds) : null;
+  const groups = options.groups ? new Set<string>(options.groups) : null;
+  return { radiusKm, limit, kinds, groups };
+}
+
+/** The nearest `limit` places, nearest first, by id where two are as near. */
+export function nearest(found: NearbyPlace[], limit: number): NearbyPlace[] {
+  found.sort((a, b) => a.distanceKm - b.distanceKm || (a.place.id < b.place.id ? -1 : 1));
+  return found.slice(0, limit);
+}
+
+/**
+ * `update()` over a function that runs one check: a call made while a check
+ * runs gets that check's result, and `onUpdate` hears each result once the
+ * check has finished.
+ */
+export function shareUpdates(run: (signal?: AbortSignal) => Promise<UpdateResult>, onUpdate: OpenOptions["onUpdate"]): Places["update"] {
+  let running: Promise<UpdateResult> | null = null;
+  return (updateOptions = {}) => {
+    if (!running) {
+      running = run(updateOptions.signal)
+        .finally(() => {
+          running = null;
+        })
+        .then((result) => {
+          // After `running` is cleared, so a handler that calls update() starts a new check.
+          try {
+            const handled = onUpdate?.(result);
+            if (handled && typeof handled.then === "function") handled.then(undefined, () => {});
+          } catch {
+            // The app's own handler failing must not change what update() answers.
+          }
+          return result;
+        });
+    }
+    return running;
+  };
+}
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -217,10 +321,8 @@ const message = (error: unknown) => (error instanceof Error ? error.message : St
 export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
   const storage = options.storage ?? memoryStorage();
   const manifestUrl = options.manifestUrl ?? DEFAULT_MANIFEST_URL;
+  if (typeof manifestUrl !== "string" || !downloadsOf(manifestUrl)) throw new TypeError("openPlaces: manifestUrl must be https");
   const fetchFn: FetchLike | undefined = options.fetch ?? (typeof globalThis.fetch === "function" ? (globalThis.fetch.bind(globalThis) as unknown as FetchLike) : undefined);
-  const gunzip = options.gunzip ?? builtInGunzip();
-  if (!gunzip) throw new TypeError("openPlaces: this runtime has no DecompressionStream, so pass a gunzip option");
-  const readers: Readers = { gunzip, sha256: options.sha256 };
   const rewrite = options.rewriteUrl ?? ((url: string) => url);
 
   async function get(url: string, signal?: AbortSignal): Promise<Uint8Array> {
@@ -239,7 +341,13 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
     }
   }
 
-  function fileUrl(entry: ManifestFile): string {
+  /**
+   * The url to fetch a file from. The manifest's url for it must be under
+   * `home`, the release downloads of the manifest's places file or database,
+   * so a bad entry cannot send the app to another host or repository.
+   */
+  function fileUrl(entry: ManifestFile, home: Downloads): string {
+    if (!underDownloads(entry.url, home)) throw new ReleaseError("manifest", `${entry.file} url is not https under the release downloads the manifest's files are in`);
     const url = rewrite(entry.url);
     // Checked as text, not with URL, whose support varies across React Native versions.
     if (typeof url !== "string" || !/^https:\/\/[^\s/?#]+[^\s]*$/i.test(url)) throw new ReleaseError("manifest", `${entry.file} url is not https`);
@@ -247,6 +355,17 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
   }
 
   const textOf = (value: string | Uint8Array | object) => (value instanceof Uint8Array ? decodeText(value) : value);
+
+  if (options.sqlite) {
+    if (options.storage || options.bundled || options.gunzip || options.sha256) {
+      throw new TypeError("openPlaces: with sqlite, the host keeps the files and the bundled copy, so do not pass storage, bundled, gunzip or sha256");
+    }
+    return openSqlitePlaces(options, options.sqlite, { get, fileUrl, manifestUrl });
+  }
+
+  const gunzip = options.gunzip ?? builtInGunzip();
+  if (!gunzip) throw new TypeError("openPlaces: this runtime has no DecompressionStream, so pass a gunzip option");
+  const readers: Readers = { gunzip, sha256: options.sha256 };
 
   /** The stored manifest, or null when there is none or it cannot be read. */
   async function storedManifest(): Promise<Manifest | null> {
@@ -273,11 +392,16 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
 
   /** Downloads, checks and reads a release, without storing it. */
   async function download(manifest: Manifest, signal?: AbortSignal) {
-    const placesGz = await get(fileUrl(manifest.places), signal);
+    const home = downloadsOf(manifest.places.url);
+    if (!home) throw new ReleaseError("manifest", `${manifest.places.file} url is not https`);
+    // Both urls are checked before either is fetched.
+    const placesUrl = fileUrl(manifest.places, home);
+    const mergedUrl = manifest.merged ? fileUrl(manifest.merged, home) : null;
+    const placesGz = await get(placesUrl, signal);
     await verify(placesGz, manifest.places, readers.sha256);
     let mergedGz: Uint8Array | null = null;
-    if (manifest.merged) {
-      mergedGz = await get(fileUrl(manifest.merged), signal);
+    if (manifest.merged && mergedUrl) {
+      mergedGz = await get(mergedUrl, signal);
       await verify(mergedGz, manifest.merged, readers.sha256);
     }
     const release = await readRelease(manifest, placesGz, mergedGz, readers, true);
@@ -305,27 +429,19 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
     }
   }
 
-  /** When the manifest was last fetched, from storage, or 0. */
-  async function lastChecked(): Promise<number> {
-    try {
-      const bytes = await storage.read(CHECKED_KEY);
-      const value = bytes ? (JSON.parse(decodeText(bytes)) as { checked_at?: unknown }).checked_at : undefined;
-      return typeof value === "number" && Number.isFinite(value) ? value : 0;
-    } catch {
-      return 0;
-    }
-  }
+  const lastChecked = () => readLastChecked(storage);
 
   const failed = (reason: UpdateFailure, error: unknown): { reason: UpdateFailure; message: string } => ({ reason, message: message(error) });
   const reasonOf = (problem: ReleaseProblem): UpdateFailure => (problem === "format" ? "manifest" : problem);
 
   /**
-   * Fetches the manifest and, when its data_version is not `current`, the
-   * release. Answers what happened, never throws. A release that checks out
-   * but cannot be stored is still answered `updated`, with `storageError`.
+   * Fetches the manifest and, when it names a release newer than `current`,
+   * the release. Answers what happened, never throws. A release that checks
+   * out but cannot be stored is still answered `updated`, with `storageError`.
    */
-  async function fetchLatest(current: string | null, signal?: AbortSignal): Promise<
+  async function fetchLatest(current: Manifest | null, signal?: AbortSignal): Promise<
     | { status: "up_to_date" }
+    | { status: "older_release" }
     | { status: "format_unsupported"; message: string }
     | { status: "failed"; reason: UpdateFailure; message: string }
     | { status: "updated"; release: LoadedRelease; storageError?: string }
@@ -341,15 +457,11 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
     } finally {
       // Written once the check has finished, so an app stopped half way
       // through a download checks again on its next open.
-      try {
-        await storage.write(CHECKED_KEY, encodeText(JSON.stringify({ checked_at: Date.now() })));
-      } catch {
-        // Without it the next open checks again, which is harmless.
-      }
+      await markChecked(storage);
     }
   }
 
-  async function afterManifest(manifestBytes: Uint8Array, current: string | null, signal?: AbortSignal): ReturnType<typeof fetchLatest> {
+  async function afterManifest(manifestBytes: Uint8Array, current: Manifest | null, signal?: AbortSignal): ReturnType<typeof fetchLatest> {
     let manifest: Manifest;
     try {
       manifest = parseManifest(decodeText(manifestBytes));
@@ -357,7 +469,10 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
       if (error instanceof ReleaseError && error.problem === "format") return { status: "format_unsupported", message: error.message };
       return { status: "failed", ...failed("manifest", error) };
     }
-    if (manifest.data_version === current) return { status: "up_to_date" };
+    if (current && manifest.data_version === current.data_version) return { status: "up_to_date" };
+    // An older release marked latest (a stale, replayed or re-pointed manifest) is never taken:
+    // it would bring back what later releases changed or took out.
+    if (current && isOlderRelease(manifest, current)) return { status: "older_release" };
     let downloaded: Awaited<ReturnType<typeof download>>;
     try {
       downloaded = await download(manifest, signal);
@@ -376,8 +491,8 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
   const updatedResult = (dataVersion: string, storageError: string | undefined): UpdateResult =>
     storageError === undefined ? { status: "updated", dataVersion, stored: true } : { status: "updated", dataVersion, stored: false, message: storageError };
 
-  // The newer of the stored and bundled copies, by their manifests' `generated`
-  // time. Only that one is read; the other is read only if it fails.
+  // The newer of the stored and bundled copies, by their release time (see
+  // `releaseTime`). Only that one is read; the other is read only if it fails.
   type Candidate = { manifest: Manifest; source: "storage" | "bundled"; read: () => Promise<LoadedRelease | null> };
   const candidates: Candidate[] = [];
   let bundleError: unknown = null;
@@ -403,7 +518,9 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
       bundleError = error;
     }
   }
-  candidates.sort((a, b) => generatedTime(b.manifest) - generatedTime(a.manifest) || (a.source === "storage" ? -1 : 1));
+  // The bundled copy goes first only when both times are read and it is the newer: a stored copy is
+  // never passed over for a time that cannot be read.
+  candidates.sort((a, b) => (isOlderRelease(a.manifest, b.manifest) ? 1 : isOlderRelease(b.manifest, a.manifest) ? -1 : a.source === "storage" ? -1 : 1));
   let open: Open | null = null;
   for (const candidate of candidates) {
     const release = await candidate.read();
@@ -427,14 +544,14 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
   }
 
   let current: Open = open;
-  let running: Promise<UpdateResult> | null = null;
 
   async function runUpdate(signal?: AbortSignal): Promise<UpdateResult> {
-    const result = await fetchLatest(current.release.manifest.data_version, signal);
+    const result = await fetchLatest(current.release.manifest, signal);
     if (result.status === "updated") current = index(result.release, "download");
     const dataVersion = current.release.manifest.data_version;
     if (result.status === "updated") lastUpdate = updatedResult(dataVersion, result.storageError);
     else if (result.status === "up_to_date") lastUpdate = { status: "up_to_date", dataVersion };
+    else if (result.status === "older_release") lastUpdate = { status: "older_release", dataVersion };
     else if (result.status === "format_unsupported") lastUpdate = { status: "format_unsupported", dataVersion, message: result.message };
     else lastUpdate = { status: "failed", dataVersion, reason: result.reason, message: result.message };
     return lastUpdate;
@@ -474,15 +591,7 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
       return resolved === undefined ? undefined : current.byId.get(resolved);
     },
     near(lat, lon, nearOptions = {}) {
-      if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180) {
-        throw new RangeError("near: lat must be between -90 and 90 and lon between -180 and 180");
-      }
-      const radiusKm = nearOptions.radiusKm ?? 25;
-      const limit = nearOptions.limit ?? 50;
-      if (!(radiusKm >= 0) || !Number.isFinite(radiusKm)) throw new RangeError("near: radiusKm must be a number 0 or more");
-      if (!Number.isInteger(limit) || limit < 0) throw new RangeError("near: limit must be a whole number 0 or more");
-      const kinds = nearOptions.kinds ? new Set<string>(nearOptions.kinds) : null;
-      const groups = nearOptions.groups ? new Set<string>(nearOptions.groups) : null;
+      const { radiusKm, limit, kinds, groups } = nearArgs(lat, lon, nearOptions);
       const found: NearbyPlace[] = [];
       for (const place of current.grid.candidates(lat, lon, radiusKm)) {
         if (kinds && !kinds.has(place.kind)) continue;
@@ -490,31 +599,12 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
         const d = distanceKm(lat, lon, place.location.lat, place.location.lon);
         if (d <= radiusKm) found.push({ place, distanceKm: d });
       }
-      found.sort((a, b) => a.distanceKm - b.distanceKm || (a.place.id < b.place.id ? -1 : 1));
-      return found.slice(0, limit);
+      return nearest(found, limit);
     },
     displayName(place) {
       return displayNameOf(place);
     },
-    update(updateOptions = {}) {
-      if (!running) {
-        running = runUpdate(updateOptions.signal)
-          .finally(() => {
-            running = null;
-          })
-          .then((result) => {
-            // After `running` is cleared, so a handler that calls update() starts a new check.
-            try {
-              const handled = options.onUpdate?.(result);
-              if (handled && typeof handled.then === "function") handled.then(undefined, () => {});
-            } catch {
-              // The app's own handler failing must not change what update() answers.
-            }
-            return result;
-          });
-      }
-      return running;
-    },
+    update: shareUpdates(runUpdate, options.onUpdate),
   };
 
   // With a copy open, the check runs after openPlaces returns, so a slow or

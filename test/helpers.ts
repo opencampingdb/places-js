@@ -46,6 +46,9 @@ export interface ReleaseEdits {
   n?: number;
   formatVersion?: number;
   formatMinor?: number;
+  /** A data_version and generated time other than release n's, written into the files as well as the manifest. */
+  dataVersion?: string;
+  generated?: string;
   places?: Record<string, unknown>[];
   merged?: Record<string, unknown>[];
   /** Change the manifest after the files are described in it. */
@@ -69,6 +72,8 @@ export function makeRelease(edits: ReleaseEdits = {}): Release {
   manifest.data_version = dataVersion(n);
   manifest.release = tag;
   manifest.generated = `2026-12-${String(n).padStart(2, "0")}T00:00:00Z`;
+  if (edits.dataVersion !== undefined) manifest.data_version = edits.dataVersion;
+  if (edits.generated !== undefined) manifest.generated = edits.generated;
   if (edits.formatVersion !== undefined) manifest.format_version = edits.formatVersion;
   if (edits.formatMinor !== undefined) manifest.format_minor = edits.formatMinor;
   Object.assign(manifest.places, { url: placesUrl, sha256: sha(placesGz), bytes: placesGz.length });
@@ -95,6 +100,10 @@ export function fakeServer() {
       files.set(release.mergedUrl, release.mergedGz);
       return release;
     },
+    /** Serves bytes at a url, the manifest's own included. */
+    serve(url: string, bytes: Uint8Array) {
+      files.set(url, bytes);
+    },
     /** Every request fails as if there were no network. */
     setOffline(value: boolean) {
       offline = value;
@@ -102,6 +111,10 @@ export function fakeServer() {
     /** The url answers with one byte changed, as a damaged download would. */
     damage(url: string) {
       broken.add(url);
+    },
+    /** The url answers as published again. */
+    repair(url: string) {
+      broken.delete(url);
     },
     fetch: (async (url) => {
       requests.push(url);

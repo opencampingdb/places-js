@@ -95,6 +95,31 @@ describe("opening the latest release", () => {
     await assert.rejects(openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL }), { name: "OpenError", reason: "manifest" });
   });
 
+  it("refuses a data file outside the release downloads the manifest's files are in", async () => {
+    const outside = [
+      "https://elsewhere.example.net/releases/data-20261201T000000Z/merged.ndjson.gz",
+      "https://example.org/other/data-20261201T000000Z/merged.ndjson.gz",
+      "https://example.org/releases/data-20261201T000000Z/../../other/merged.ndjson.gz",
+      "https://example.org/releases/%2e%2e/other/merged.ndjson.gz",
+      "https://example.org/releases/./x/merged.ndjson.gz",
+      "https://user@example.org/releases/data-20261201T000000Z/merged.ndjson.gz",
+    ];
+    for (const url of outside) {
+      const server = fakeServer();
+      const release = server.publish(makeRelease({ edit: (m) => ((m.merged as { url: string }).url = url) }));
+      server.serve(url, release.mergedGz);
+      await assert.rejects(openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL }), { name: "OpenError", reason: "manifest" }, url);
+      assert.ok(!server.requests.includes(url), url);
+    }
+  });
+
+  it("refuses a manifest url that is not https", async () => {
+    const server = fakeServer();
+    server.publish(makeRelease());
+    await assert.rejects(openPlaces({ fetch: server.fetch, manifestUrl: "http://example.org/releases/latest/download/manifest.json" }), TypeError);
+    assert.deepEqual(server.requests, []);
+  });
+
   it("fetches files through rewriteUrl", async () => {
     const server = fakeServer();
     const release = server.publish(makeRelease());

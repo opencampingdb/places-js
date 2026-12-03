@@ -1,0 +1,787 @@
+import type { Place } from "./generated.js";
+import { ATTRIBUTION, displayName as displayNameOf } from "./display.js";
+import { EARTH_RADIUS_KM, distanceKm } from "./grid.js";
+import {
+  OpenError,
+  CHECK_INTERVAL_MS,
+  markChecked,
+  nearArgs,
+  readLastChecked,
+  shareUpdates,
+  type NearbyPlace,
+  type OpenOptions,
+  type Places,
+  type ReleaseInfo,
+  type UpdateFailure,
+  type UpdateResult,
+} from "./places.js";
+import {
+  ReleaseError,
+  SUPPORTED_FORMAT_VERSION,
+  decodeText,
+  downloadsOf,
+  encodeText,
+  isOlderRelease,
+  parseManifest,
+  underDownloads,
+  type Downloads,
+  type Manifest,
+  type ManifestFile,
+} from "./release.js";
+import type { ReleaseStorage } from "./storage.js";
+
+/** The database layouts (`layout_version`) this package reads. A release of any other layout is refused. */
+export const SUPPORTED_LAYOUT_VERSIONS: readonly number[] = [3, 4];
+
+/** The most changesets one update applies. A longer path downloads the whole database instead. */
+export const MAX_CHANGESET_CHAIN = 50;
+
+/** A value bound to a query. */
+export type SqlValue = string | number | null;
+
+/** A connection to one database file, open for reading. */
+export interface SqliteConnection {
+  /** Every row a query answers, as objects keyed by column name. Queries are short, so this is synchronous. */
+  all(sql: string, params?: readonly SqlValue[]): Record<string, unknown>[];
+  /** Closes the connection. */
+  close(): Promise<void>;
+}
+
+/** The SQLite database shipped inside the app, so the first launch works with no network. */
+export interface BundledDatabase {
+  /** The manifest.json of the release the database comes from, as text, bytes or a parsed object. */
+  manifest: string | Uint8Array | object;
+  /** Copies the bundled database file (unpacked, not gzipped) to `file` in the host's folder. */
+  copyTo(file: string): Promise<void>;
+}
+
+/**
+ * What the SQLite backend needs from the platform: a folder of files, an
+ * SQLite library and a way to download. `expoSqliteDatabase()` from
+ * `@opencampingdb/places/expo-sqlite` is one. Every `file` is a plain name in
+ * the host's folder. `read`, `write` and `remove` are as for any
+ * `ReleaseStorage`; `remove` also removes database files.
+ */
+export interface SqliteHost extends ReleaseStorage {
+  /** Opens a database file for reading. Throws when it is missing or is not a database. */
+  open(file: string): Promise<SqliteConnection>;
+  /**
+   * Applies the changesets in order to a database file, in one transaction on
+   * a connection of its own that is closed afterwards, with SQLite's defensive
+   * mode off, aborting on a conflict where the library lets it (expo-sqlite
+   * replaces the row instead). All or nothing: when it throws, the file holds
+   * what it held before. The package applies them to a copy of the open file,
+   * never to the file it reads, and checks the copy's release afterwards.
+   */
+  applyChangesets(file: string, changesets: readonly Uint8Array[]): Promise<void>;
+  /** Copies a file, replacing `to`. */
+  copy(from: string, to: string): Promise<void>;
+  /** Downloads `url` to `file`, replacing it. Throws when the request fails or answers other than 2xx, or when `signal` stops it. */
+  download(url: string, file: string, signal?: AbortSignal): Promise<void>;
+  /** The size in bytes and the SHA-256, as lower case hex, of a file. */
+  check(file: string): Promise<{ bytes: number; sha256: string }>;
+  /** Writes the gunzipped contents of `from` to `to`, a piece at a time, so neither is held whole in memory. */
+  gunzip(from: string, to: string): Promise<void>;
+  /** The names of the files in the folder. */
+  list(): Promise<string[]>;
+  /** The database shipped inside the app, if there is one. */
+  bundled?: BundledDatabase | undefined;
+}
+
+/** What openPlaces shares with the SQLite backend. */
+export interface Network {
+  get(url: string, signal?: AbortSignal): Promise<Uint8Array>;
+  fileUrl(entry: ManifestFile, home: Downloads): string;
+  manifestUrl: string;
+}
+
+/** The file that names the open database. Written last, so a run stopped half way keeps the last good copy. */
+const POINTER_KEY = "database.json";
+/** The manifest whose changesets failed to apply: its whole database is taken without trying them again. */
+const APPLY_FAILED_KEY = "apply-failed.txt";
+/**
+ * The manifest whose whole database, downloaded in full and checked, did not
+ * hold its release or held one of a format or layout this package does not
+ * read, as `<parse or format> <data_version> <database sha256> <format
+ * version> <layouts>`, the last two being what this package reads: it is not
+ * downloaded again until the manifest changes or the package reads more.
+ */
+const DATABASE_FAILED_KEY = "database-failed.txt";
+const isDatabaseFile = (name: string) => /^ocdb-[A-Za-z0-9_-]+\.db$/.test(name);
+/** Files this backend makes and may tidy away: databases, their journals and temporary downloads. */
+const isOwnFile = (name: string) => /^(ocdb-[A-Za-z0-9_-]+\.db(-journal|-wal|-shm)?|download-.*|changeset-.*)$/.test(name);
+
+let sequence = 0;
+const newDatabaseName = () => `ocdb-${Date.now().toString(36)}-${(++sequence).toString(36)}.db`;
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** The `release` row of a database. */
+interface ReleaseRow {
+  data_version: string;
+  release: string | null;
+  generated: string | null;
+  format_version: number;
+  format_minor: number;
+  layout_version: number;
+  licence: string | null;
+  attribution: string | null;
+}
+
+/** The parts of a manifest the database needs, beyond what `parseManifest` reads. */
+interface DatabaseManifest {
+  manifest: Manifest;
+  layout: number | null;
+  database: (ManifestFile & { unpackedBytes?: number }) | null;
+  /** The release downloads the database is in, or null when its url is not https. */
+  home: Downloads | null;
+  changesets: Changeset[];
+}
+
+interface Changeset extends ManifestFile {
+  from: string;
+  to: string;
+  day: boolean;
+  unpackedBytes?: number;
+}
+
+const unpackedOf = (value: unknown): number | undefined => (Number.isSafeInteger(value) && (value as number) >= 0 ? (value as number) : undefined);
+
+function fileOf(value: unknown): ManifestFile | null {
+  if (!isRecord(value)) return null;
+  const { file, url, sha256, bytes } = value;
+  if (typeof file !== "string" || typeof url !== "string" || typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256) || !Number.isSafeInteger(bytes) || (bytes as number) < 0) return null;
+  return { file, url, sha256, bytes: bytes as number };
+}
+
+/**
+ * Reads the database entries of a manifest. Changeset entries that are not
+ * well formed, or whose url is not under the release downloads the database
+ * is in, are left out, so a bad entry cannot send the app to another host or
+ * repository.
+ */
+export function databaseManifest(value: unknown): DatabaseManifest {
+  const manifest = parseManifest(value);
+  const raw = manifest.raw;
+  const layout = Number.isSafeInteger(raw.layout_version) ? (raw.layout_version as number) : null;
+  const file = fileOf(raw.database);
+  const unpacked = isRecord(raw.database) ? unpackedOf(raw.database.unpacked_bytes) : undefined;
+  const database = file ? { ...file, ...(unpacked === undefined ? {} : { unpackedBytes: unpacked }) } : null;
+  const home = database ? (downloadsOf(database.url) ?? null) : null;
+  const changesets: Changeset[] = [];
+  for (const entry of Array.isArray(raw.changesets) ? (raw.changesets as unknown[]) : []) {
+    const f = fileOf(entry);
+    if (!f || !home || !underDownloads(f.url, home) || !isRecord(entry) || typeof entry.from !== "string" || typeof entry.to !== "string") continue;
+    const size = unpackedOf(entry.unpacked_bytes);
+    changesets.push({ ...f, from: entry.from, to: entry.to, day: entry.day === true, ...(size === undefined ? {} : { unpackedBytes: size }) });
+  }
+  return { manifest, layout, database, home, changesets };
+}
+
+/**
+ * The fewest changesets that lead from `from` to `to`, or null when none do.
+ * Of two paths with as few files, the one with more daily changesets wins.
+ */
+export function changesetPath<C extends { from: string; to: string; day: boolean }>(changesets: readonly C[], from: string, to: string): C[] | null {
+  if (from === to) return [];
+  const best = new Map<string, { via: C | null; nonDaily: number }>([[from, { via: null, nonDaily: 0 }]]);
+  let frontier = [from];
+  while (frontier.length > 0 && !best.has(to)) {
+    const level = new Map<string, { via: C; nonDaily: number }>();
+    for (const at of frontier) {
+      const here = best.get(at)!;
+      for (const edge of changesets) {
+        if (edge.from !== at || best.has(edge.to)) continue;
+        const nonDaily = here.nonDaily + (edge.day ? 0 : 1);
+        const known = level.get(edge.to);
+        if (!known || nonDaily < known.nonDaily) level.set(edge.to, { via: edge, nonDaily });
+      }
+    }
+    for (const [release, step] of level) best.set(release, step);
+    frontier = [...level.keys()];
+  }
+  if (!best.has(to)) return null;
+  const path: C[] = [];
+  for (let step = best.get(to)!; step.via; step = best.get(step.via.from)!) path.unshift(step.via);
+  return path;
+}
+
+/**
+ * Whether a path is worth applying rather than downloading the whole
+ * database: 1 to MAX_CHANGESET_CHAIN files, fewer bytes to download than the
+ * database, and, when the manifest gives every size, fewer bytes unpacked.
+ */
+function takesPath(path: readonly Changeset[], database: ManifestFile & { unpackedBytes?: number }): boolean {
+  if (path.length === 0 || path.length > MAX_CHANGESET_CHAIN) return false;
+  if (path.reduce((sum, entry) => sum + entry.bytes, 0) >= database.bytes) return false;
+  const sizes = path.map((entry) => entry.unpackedBytes);
+  if (database.unpackedBytes !== undefined && sizes.every((size) => size !== undefined)) {
+    if (sizes.reduce((sum: number, size) => sum + size!, 0) >= database.unpackedBytes) return false;
+  }
+  return true;
+}
+
+/** Reads and checks a database's `release` row, refusing a format or layout this package does not read. */
+function releaseRow(conn: SqliteConnection): ReleaseRow {
+  const row = conn.all("SELECT data_version, release, generated, format_version, format_minor, layout_version, licence, attribution FROM release WHERE id = 1")[0];
+  if (!row || typeof row.data_version !== "string" || typeof row.format_version !== "number" || typeof row.layout_version !== "number") {
+    throw new ReleaseError("parse", "the database has no release row");
+  }
+  if (row.format_version > SUPPORTED_FORMAT_VERSION) throw new ReleaseError("format", `the database's format_version ${row.format_version} is newer than ${SUPPORTED_FORMAT_VERSION}`);
+  if (!SUPPORTED_LAYOUT_VERSIONS.includes(row.layout_version)) throw new ReleaseError("format", `the database's layout_version ${row.layout_version} is not one this package reads`);
+  const text = (v: unknown) => (typeof v === "string" ? v : null);
+  return {
+    data_version: row.data_version,
+    release: text(row.release),
+    generated: text(row.generated),
+    format_version: row.format_version,
+    format_minor: typeof row.format_minor === "number" ? row.format_minor : 0,
+    layout_version: row.layout_version,
+    licence: text(row.licence),
+    attribution: text(row.attribution),
+  };
+}
+
+/**
+ * Whether a stored database failed to open because it is not a database this
+ * package can read at all (SQLite's own messages for a file that is not a
+ * database, is damaged or has no release table) or has no release row, as
+ * against for a moment, as "database is locked".
+ */
+const isBroken = (error: unknown) => (error instanceof ReleaseError && error.problem === "parse") || /not a database|malformed|no such table/i.test(message(error));
+
+/** One open database file. */
+interface Open {
+  conn: SqliteConnection;
+  file: string;
+  release: ReleaseRow;
+  source: ReleaseInfo["source"];
+  /** Whether the layout 4 grid cell index is there. */
+  cells: boolean;
+  size?: number;
+  all?: readonly Place[];
+}
+
+/** The longitude and latitude boxes a circle fits in: two when it crosses longitude 180. */
+export function boxes(lat: number, lon: number, radiusKm: number): Array<[south: number, west: number, north: number, east: number]> {
+  const rad = Math.PI / 180;
+  // A little more than the radius, so rounding never drops a place on the edge: the exact distance decides.
+  const angle = (radiusKm / EARTH_RADIUS_KM) * (1 + 1e-9) + 1e-12;
+  const south = Math.max(-90, lat - angle / rad);
+  const north = Math.min(90, lat + angle / rad);
+  // A circle over a pole, or one wide enough that its east and west edges meet, takes every longitude.
+  const sinAngle = Math.sin(Math.min(angle, Math.PI / 2));
+  const cosLat = Math.cos(lat * rad);
+  if (south <= -90 || north >= 90 || angle >= Math.PI / 2 || sinAngle >= cosLat) return [[south, -180, north, 180]];
+  const dLon = Math.asin(sinAngle / cosLat) / rad;
+  const west = lon - dLon;
+  const east = lon + dLon;
+  if (west < -180) return [[south, west + 360, north, 180], [south, -180, north, east]];
+  if (east > 180) return [[south, west, north, 180], [south, -180, north, east - 360]];
+  return [[south, west, north, east]];
+}
+
+// The cells as the data repository's docs give them: 0.1 degree rows from 90 S, 3600 cells a row.
+const CELLS_QUERY = `WITH RECURSIVE rows(row) AS (
+  SELECT CAST((? + 90) * 10 AS INTEGER)
+  UNION ALL SELECT row + 1 FROM rows WHERE row < CAST((? + 90) * 10 AS INTEGER)
+)
+SELECT p.id, p.lat, p.lon FROM rows
+CROSS JOIN places_cells c ON c.cell BETWEEN row * 3600 + CAST((? + 180) * 10 AS INTEGER) AND row * 3600 + CAST((? + 180) * 10 AS INTEGER)
+CROSS JOIN places p ON p.id = c.place
+WHERE p.lat BETWEEN ? AND ? AND p.lon BETWEEN ? AND ?`;
+const LAT_LON_QUERY = `SELECT p.id, p.lat, p.lon FROM places p WHERE p.lat BETWEEN ? AND ? AND p.lon BETWEEN ? AND ?`;
+
+class Stop extends Error {
+  constructor(
+    readonly reason: UpdateFailure,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/** Runs a step, answering a failure as `reason`. A ReleaseError keeps its own problem. */
+async function step<T>(reason: UpdateFailure, run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (error instanceof Stop) throw error;
+    if (error instanceof ReleaseError) throw new Stop(error.problem === "format" ? "manifest" : error.problem, error.message);
+    throw new Stop(reason, message(error));
+  }
+}
+
+/** A downloaded database whose release row is of a format or layout this package does not read. */
+class Unsupported extends Error {}
+
+function stopIfAborted(signal?: AbortSignal) {
+  if (signal?.aborted) throw new Stop("network", "the update was stopped");
+}
+
+/** openPlaces with a SQLite host: see `OpenOptions.sqlite`. */
+export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, net: Network): Promise<Places> {
+  /**
+   * Opens a database file and reads its release row. Throws a ReleaseError
+   * when the row is missing or of a format or layout this package does not
+   * read, and the host's error when the file does not open or read.
+   */
+  async function openOnce(file: string, source: ReleaseInfo["source"]): Promise<Open> {
+    const conn = await host.open(file);
+    try {
+      const release = releaseRow(conn);
+      const cells = conn.all("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'places_cells'").length > 0;
+      return { conn, file, release, source, cells };
+    } catch (error) {
+      await conn.close().catch(() => {});
+      throw error;
+    }
+  }
+
+  /** `openOnce`, tried a second time when the host fails, as a database that is locked for a moment can make it. */
+  async function openFile(file: string, source: ReleaseInfo["source"]): Promise<Open> {
+    try {
+      return await openOnce(file, source);
+    } catch (error) {
+      if (error instanceof ReleaseError) throw error;
+      return await openOnce(file, source);
+    }
+  }
+
+  async function pointer(): Promise<string | null> {
+    try {
+      const bytes = await host.read(POINTER_KEY);
+      const file = bytes ? (JSON.parse(decodeText(bytes)) as { file?: unknown }).file : undefined;
+      return typeof file === "string" && isDatabaseFile(file) ? file : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // The pointer names the stored file and, from 0.2.0, its release, so a file that later does
+  // not open can still be compared with what a manifest offers.
+  const writePointer = (file: string, release: ReleaseRow) =>
+    host.write(POINTER_KEY, encodeText(JSON.stringify({ file, data_version: release.data_version, generated: release.generated })));
+
+  /** The release the pointer says its file holds, when it says. */
+  async function pointerRelease(): Promise<{ data_version: string; generated: string | null } | null> {
+    try {
+      const bytes = await host.read(POINTER_KEY);
+      const value = bytes ? (JSON.parse(decodeText(bytes)) as { data_version?: unknown; generated?: unknown }) : null;
+      if (!value || typeof value.data_version !== "string") return null;
+      return { data_version: value.data_version, generated: typeof value.generated === "string" ? value.generated : null };
+    } catch {
+      return null;
+    }
+  }
+
+  async function removeQuietly(file: string) {
+    try {
+      await host.remove(file);
+    } catch {
+      // A file left behind takes space; the next open tidies it.
+    }
+  }
+
+  /** Removes every file of ours but those named in `keep` and the one the pointer names. */
+  async function tidy(keep: readonly string[]) {
+    let names: string[];
+    try {
+      names = await host.list();
+    } catch {
+      return;
+    }
+    const named = await pointer();
+    const kept = named === null ? keep : [...keep, named];
+    for (const name of names) if (isOwnFile(name) && !kept.some((file) => name === file || name.startsWith(`${file}-`))) await removeQuietly(name);
+  }
+
+  // The stored copy, then the bundled one when it is newer.
+  let open: Open | null = null;
+  const storedFile = await pointer();
+  // A stored database that is there but did not open, twice, for a reason that may pass (it
+  // is locked, say): it may be newer than the bundled copy, so it stays, and stays named, for
+  // the next launch to try again. One of a format this package does not read, or that is not a
+  // readable database at all, is let go, so the bundled copy is named and the file tidied away.
+  let unopened: string | null = null;
+  let unopenedRelease: { data_version: string; generated: string | null } | null = null;
+  if (storedFile) {
+    try {
+      open = await openFile(storedFile, "storage");
+    } catch (error) {
+      const refused = error instanceof ReleaseError && error.problem === "format";
+      if (!refused && !isBroken(error) && (await host.list().catch(() => [] as string[])).includes(storedFile)) {
+        unopened = storedFile;
+        unopenedRelease = await pointerRelease();
+      }
+    }
+  }
+  let bundleError: unknown = null;
+  if (host.bundled) {
+    try {
+      const bundled = host.bundled;
+      const manifest = databaseManifest(bundled.manifest instanceof Uint8Array ? decodeText(bundled.manifest) : bundled.manifest);
+      // Only a bundled copy known to be newer replaces the stored one: never one whose time, or
+      // the stored one's, cannot be read.
+      if (!open || isOlderRelease(open.release, manifest.manifest)) {
+        const file = newDatabaseName();
+        await bundled.copyTo(file);
+        const copy = await openFile(file, "bundled").catch(() => null);
+        if (!copy) {
+          await removeQuietly(file);
+          throw new ReleaseError("parse", "the bundled database could not be read");
+        }
+        try {
+          if (unopened === null) await writePointer(file, copy.release);
+        } catch {
+          // Opened all the same; the next launch copies it again.
+        }
+        if (open) await open.conn.close().catch(() => {});
+        open = copy;
+      }
+    } catch (error) {
+      bundleError = error;
+    }
+  }
+
+  let lastUpdate: UpdateResult | null = null;
+
+  /** A small value kept in a file of the folder, and in memory once read. */
+  function remembered(key: string) {
+    let value: string | null | undefined;
+    return {
+      async read(): Promise<string | null> {
+        if (value === undefined) {
+          try {
+            const bytes = await host.read(key);
+            value = bytes ? decodeText(bytes) : null;
+          } catch {
+            value = null;
+          }
+        }
+        return value;
+      },
+      async write(next: string | null) {
+        if (value === next) return;
+        value = next;
+        try {
+          if (next === null) await host.remove(key);
+          else await host.write(key, encodeText(next));
+        } catch {
+          // Kept in memory: at worst the work is tried once more after a restart.
+        }
+      },
+    };
+  }
+  const applyFailed = remembered(APPLY_FAILED_KEY);
+  const databaseFailed = remembered(DATABASE_FAILED_KEY);
+
+  /** Downloads a file to `name` and checks its size and SHA-256 against the manifest. */
+  async function fetchChecked(entry: ManifestFile, home: Downloads, name: string, signal?: AbortSignal) {
+    const url = await step("manifest", async () => net.fileUrl(entry, home));
+    await step("network", () => host.download(url, name, signal));
+    stopIfAborted(signal);
+    const found = await step("storage", () => host.check(name));
+    if (found.bytes !== entry.bytes) throw new Stop("checksum", `${entry.file} is ${found.bytes} bytes, the manifest says ${entry.bytes}`);
+    if (found.sha256.toLowerCase() !== entry.sha256) throw new Stop("checksum", `${entry.file} has SHA-256 ${found.sha256}, the manifest says ${entry.sha256}`);
+  }
+
+  /**
+   * Downloads, checks, unpacks and opens the whole database of a manifest.
+   * The caller makes it current. A database that checks out against the
+   * manifest but does not hold its release, or holds one of a format or
+   * layout this package does not read, is remembered under `failedKey`, so
+   * it is not downloaded again until the manifest changes. A download that
+   * fails its size or SHA-256, as one that stopped short does, is not.
+   */
+  async function downloadWhole(m: DatabaseManifest, database: ManifestFile, home: Downloads, failedKey: string, signal?: AbortSignal): Promise<Open> {
+    const file = newDatabaseName();
+    const DOWNLOAD = `download-${file}.gz`;
+    try {
+      await fetchChecked(database, home, DOWNLOAD, signal);
+      await step("gunzip", () => host.gunzip(DOWNLOAD, file));
+      await removeQuietly(DOWNLOAD);
+      let next: Open;
+      try {
+        next = await openFile(file, "download");
+      } catch (error) {
+        if (!(error instanceof ReleaseError)) throw new Stop("parse", `the downloaded database could not be read: ${message(error)}`);
+        if (error.problem === "format") {
+          await databaseFailed.write(`format ${failedKey}`);
+          throw new Unsupported(error.message);
+        }
+        await databaseFailed.write(`parse ${failedKey}`);
+        throw new Stop("parse", error.message);
+      }
+      if (next.release.data_version !== m.manifest.data_version) {
+        await next.conn.close().catch(() => {});
+        await databaseFailed.write(`parse ${failedKey}`);
+        throw new Stop("parse", `the downloaded database holds ${next.release.data_version}, the manifest names ${m.manifest.data_version}`);
+      }
+      return next;
+    } catch (error) {
+      await removeQuietly(DOWNLOAD);
+      await removeQuietly(file);
+      throw error;
+    }
+  }
+
+  /** Downloads and checks each changeset on a path, gunzipped. */
+  async function fetchPath(path: readonly Changeset[], home: Downloads, signal?: AbortSignal): Promise<Uint8Array[]> {
+    const chain: Uint8Array[] = [];
+    const run = newDatabaseName().slice(5, -3);
+    for (const [i, entry] of path.entries()) {
+      const packed = `changeset-${run}-${i}.gz`;
+      const unpacked = `changeset-${run}-${i}.bin`;
+      try {
+        await fetchChecked(entry, home, packed, signal);
+        await step("gunzip", () => host.gunzip(packed, unpacked));
+        const bytes = await step("storage", () => host.read(unpacked));
+        if (!bytes) throw new Stop("storage", `${entry.file} was not kept`);
+        chain.push(bytes);
+      } finally {
+        await removeQuietly(packed);
+        await removeQuietly(unpacked);
+      }
+    }
+    return chain;
+  }
+
+  /**
+   * Fetches the manifest and, when it names a release newer than the open
+   * one, or the open one in another layout, moves to that release: by
+   * changesets when there is a path, else by the whole database. Never throws.
+   */
+  async function runUpdate(signal?: AbortSignal): Promise<UpdateResult> {
+    try {
+      const result = await checkOnce(signal);
+      lastUpdate = result;
+      // A stored file that did not open stays named until an update moves to a newer release:
+      // a manifest that offers nothing newer than the open copy says nothing about that file,
+      // which may be newer than both (a stale or replayed manifest).
+      if (result.status === "updated") {
+        unopened = null;
+        unopenedRelease = null;
+      }
+      return result;
+    } finally {
+      await markChecked(host);
+    }
+  }
+
+  async function checkOnce(signal?: AbortSignal): Promise<UpdateResult> {
+    const dataVersion = () => current?.release.data_version ?? "";
+    let manifestBytes: Uint8Array;
+    try {
+      manifestBytes = await net.get(net.manifestUrl, signal);
+    } catch (error) {
+      return { status: "failed", dataVersion: dataVersion(), reason: "network", message: message(error) };
+    }
+    let m: DatabaseManifest;
+    try {
+      m = databaseManifest(decodeText(manifestBytes));
+    } catch (error) {
+      if (error instanceof ReleaseError && error.problem === "format") return { status: "format_unsupported", dataVersion: dataVersion(), message: error.message };
+      return { status: "failed", dataVersion: dataVersion(), reason: "manifest", message: message(error) };
+    }
+    if (m.layout === null || !SUPPORTED_LAYOUT_VERSIONS.includes(m.layout)) {
+      return { status: "format_unsupported", dataVersion: dataVersion(), message: `layout_version ${String(m.layout)} is not one this package reads (${SUPPORTED_LAYOUT_VERSIONS.join(", ")})` };
+    }
+    if (!m.database) return { status: "failed", dataVersion: dataVersion(), reason: "manifest", message: "the manifest has no database" };
+    if (!m.home) return { status: "failed", dataVersion: dataVersion(), reason: "manifest", message: "the manifest's database url is not https" };
+    if (current && m.manifest.data_version === current.release.data_version && m.layout === current.release.layout_version) return { status: "up_to_date", dataVersion: dataVersion() };
+    // An older release marked latest (a stale, replayed or re-pointed manifest) is never taken:
+    // it would bring back what later releases changed or took out.
+    if (current && isOlderRelease(m.manifest, current.release)) return { status: "older_release", dataVersion: dataVersion() };
+    // Nor, while a copy is open, one no newer than a stored file that did not open: taking it
+    // would name it in place of that file. With nothing open, any release beats none.
+    if (current && unopenedRelease && (m.manifest.data_version === unopenedRelease.data_version || isOlderRelease(m.manifest, unopenedRelease))) {
+      return { status: "older_release", dataVersion: dataVersion() };
+    }
+    const database = m.database;
+    const home = m.home;
+    const failedKey = `${m.manifest.data_version} ${database.sha256}`;
+    // What this package reads goes in the remembered failure too, so an upgrade that reads more tries again.
+    const databaseKey = `${failedKey} ${SUPPORTED_FORMAT_VERSION} ${SUPPORTED_LAYOUT_VERSIONS.join(",")}`;
+    let applyError: string | undefined;
+    try {
+      // Changesets, when the open database is of the manifest's layout and a short enough path leads to the manifest's release.
+      const from = current;
+      const path = from && from.release.layout_version === m.layout && (await applyFailed.read()) !== failedKey ? changesetPath(m.changesets, from.release.data_version, m.manifest.data_version) : null;
+      let next: Open | null = null;
+      if (from && path && takesPath(path, database)) {
+        const chain = await fetchPath(path, home, signal);
+        stopIfAborted(signal);
+        // Applied to a copy, so the open file is never written while the app reads it, and
+        // stays the last good copy until the new one is checked and named.
+        const file = newDatabaseName();
+        try {
+          await step("storage", () => host.copy(from.file, file));
+          try {
+            await host.applyChangesets(file, chain);
+          } catch (error) {
+            // An apply that fails once fails the same way again, so this manifest's whole
+            // database is taken now and on later runs.
+            applyError = message(error);
+            await applyFailed.write(failedKey);
+          }
+          if (applyError === undefined) {
+            const applied = await openFile(file, "download").catch(() => null);
+            // A chain that led anywhere but the manifest's release starts again from the whole database.
+            if (applied && applied.release.data_version === m.manifest.data_version) next = applied;
+            else await applied?.conn.close().catch(() => {});
+          }
+        } finally {
+          if (!next) await removeQuietly(file);
+        }
+      }
+      if (!next) {
+        const held = await databaseFailed.read();
+        const extra = applyError === undefined ? "" : ` (after the changesets did not apply: ${applyError})`;
+        if (held === `parse ${databaseKey}`) {
+          return { status: "failed", dataVersion: dataVersion(), reason: "parse", message: `an earlier update found this manifest's database does not hold ${m.manifest.data_version} (or has no release row), so it is not downloaded again until the manifest changes${extra}` };
+        }
+        if (held === `format ${databaseKey}`) {
+          return { status: "format_unsupported", dataVersion: dataVersion(), message: `an earlier update found this manifest's database is of a format or layout this package does not read, so it is not downloaded again until the manifest changes${extra}` };
+        }
+        next = await downloadWhole(m, database, home, databaseKey, signal);
+      }
+      const previous = current;
+      current = next;
+      let storageError: string | undefined;
+      try {
+        await writePointer(next.file, next.release);
+      } catch (error) {
+        storageError = message(error);
+      }
+      if (previous) {
+        await previous.conn.close().catch(() => {});
+        // Kept when the pointer still names it, for the next launch.
+        if (storageError === undefined) await removeQuietly(previous.file);
+      }
+      await applyFailed.write(null);
+      await databaseFailed.write(null);
+      const why = [applyError === undefined ? null : `the changesets did not apply (${applyError}), so the whole database was downloaded`, storageError ?? null].filter((text) => text !== null);
+      const result: UpdateResult = { status: "updated", dataVersion: next.release.data_version, stored: storageError === undefined };
+      if (why.length > 0) result.message = why.join("; ");
+      return result;
+    } catch (error) {
+      const extra = applyError === undefined ? "" : ` (after the changesets did not apply: ${applyError})`;
+      if (error instanceof Unsupported) return { status: "format_unsupported", dataVersion: dataVersion(), message: error.message + extra };
+      const stop = error instanceof Stop ? error : new Stop("parse", message(error));
+      return { status: "failed", dataVersion: dataVersion(), reason: stop.reason, message: stop.message + extra };
+    }
+  }
+
+  let current: Open | null = open;
+  if (!current) {
+    const result = await runUpdate();
+    if (result.status === "format_unsupported") throw new OpenError("format_unsupported", result.message ?? "the release is of a format this package does not read");
+    if (result.status === "failed" || !current) {
+      const extra = bundleError ? ` (the bundled database could not be read: ${message(bundleError)})` : "";
+      throw new OpenError(result.reason ?? "manifest", `no copy to open and the download failed: ${result.message ?? "no copy"}${extra}`);
+    }
+  }
+  const opened: Open = current;
+  await tidy([opened.file]);
+  const now = () => current ?? opened;
+
+  function parse(record: unknown): Place {
+    if (typeof record !== "string") throw new ReleaseError("parse", "a place has no record");
+    return JSON.parse(record) as Place;
+  }
+
+  const places: Places = {
+    get info() {
+      const r = now().release;
+      const info: ReleaseInfo = { dataVersion: r.data_version, formatVersion: r.format_version, formatMinor: r.format_minor, source: now().source };
+      if (r.release !== null) info.release = r.release;
+      if (r.generated !== null) info.generated = r.generated;
+      if (r.licence !== null) info.licence = r.licence;
+      return info;
+    },
+    get dataVersion() {
+      return now().release.data_version;
+    },
+    get attribution() {
+      return now().release.attribution ?? ATTRIBUTION;
+    },
+    get lastUpdate() {
+      return lastUpdate;
+    },
+    get size() {
+      const o = now();
+      o.size ??= Number(o.conn.all("SELECT count(*) AS n FROM places")[0]?.n ?? 0);
+      return o.size;
+    },
+    all() {
+      const o = now();
+      o.all ??= o.conn.all("SELECT record FROM places ORDER BY id").map((row) => parse(row.record));
+      return o.all;
+    },
+    resolveId(id) {
+      const { conn } = now();
+      if (conn.all("SELECT id FROM places WHERE id = ?", [id]).length > 0) return id;
+      const row = conn.all("SELECT m.merged_into AS id FROM merged m JOIN places p ON p.id = m.merged_into WHERE m.id = ?", [id])[0];
+      return typeof row?.id === "string" ? row.id : undefined;
+    },
+    get(id) {
+      const resolved = places.resolveId(id);
+      if (resolved === undefined) return undefined;
+      const row = now().conn.all("SELECT record FROM places WHERE id = ?", [resolved])[0];
+      return row ? parse(row.record) : undefined;
+    },
+    near(lat, lon, nearOptions = {}) {
+      const { radiusKm, limit, kinds, groups } = nearArgs(lat, lon, nearOptions);
+      if (limit === 0 || kinds?.size === 0 || groups?.size === 0) return [];
+      const o = now();
+      let filter = "";
+      const extra: SqlValue[] = [];
+      if (kinds) {
+        filter += ` AND p.kind IN (${[...kinds].map(() => "?").join(", ")})`;
+        extra.push(...kinds);
+      }
+      if (groups) {
+        filter += ` AND p."group" IN (${[...groups].map(() => "?").join(", ")})`;
+        extra.push(...groups);
+      }
+      const found: Array<{ id: string; distanceKm: number }> = [];
+      for (const [south, west, north, east] of boxes(lat, lon, radiusKm)) {
+        const rows = o.cells
+          ? o.conn.all(CELLS_QUERY + filter, [south, north, west, east, south, north, west, east, ...extra])
+          : o.conn.all(LAT_LON_QUERY + filter, [south, north, west, east, ...extra]);
+        for (const row of rows) {
+          if (typeof row.lat !== "number" || typeof row.lon !== "number" || typeof row.id !== "string") continue;
+          const d = distanceKm(lat, lon, row.lat, row.lon);
+          if (d <= radiusKm) found.push({ id: row.id, distanceKm: d });
+        }
+      }
+      // Sorted on ids and distances alone, so only the records of the places returned are read.
+      found.sort((a, b) => a.distanceKm - b.distanceKm || (a.id < b.id ? -1 : 1));
+      const seen = new Set<string>();
+      const out: NearbyPlace[] = [];
+      for (const hit of found) {
+        if (out.length >= limit) break;
+        // Two boxes never overlap, but a place on longitude 180 can be read from both.
+        if (seen.has(hit.id)) continue;
+        seen.add(hit.id);
+        const row = o.conn.all("SELECT record FROM places WHERE id = ?", [hit.id])[0];
+        if (row) out.push({ place: parse(row.record), distanceKm: hit.distanceKm });
+      }
+      return out;
+    },
+    displayName(place) {
+      return displayNameOf(place);
+    },
+    update: shareUpdates(runUpdate, options.onUpdate),
+  };
+
+  if (opened.source !== "download" && options.update !== false && Date.now() - (await readLastChecked(host)) >= CHECK_INTERVAL_MS) {
+    places.update().catch(() => {
+      // update() answers failures; this only keeps a surprise off the console.
+    });
+  }
+  return places;
+}
+

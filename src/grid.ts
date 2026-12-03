@@ -3,7 +3,7 @@ import type { Place } from "./generated.js";
 const CELL = 0.5; // degrees
 const LAT_CELLS = 180 / CELL;
 const LON_CELLS = 360 / CELL;
-const EARTH_RADIUS_KM = 6371.0088;
+export const EARTH_RADIUS_KM = 6371.0088;
 const KM_PER_DEGREE = (Math.PI * EARTH_RADIUS_KM) / 180;
 
 const latCell = (lat: number) => Math.min(LAT_CELLS - 1, Math.max(0, Math.floor((lat + 90) / CELL)));
