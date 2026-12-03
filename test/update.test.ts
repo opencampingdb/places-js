@@ -170,6 +170,30 @@ describe("checking for an update", () => {
     }
   });
 
+  it("never moves back to an older release, from a download or from a bundled copy", async () => {
+    const storage = memoryStorage();
+    const server = fakeServer();
+    server.publish(release2());
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage });
+    // A stale, replayed or re-pointed "latest" manifest names release 1.
+    server.publish(makeRelease());
+    server.requests.length = 0;
+    assert.deepEqual(await places.update(), { status: "older_release", dataVersion: dataVersion(2) });
+    assert.deepEqual(server.requests, [MANIFEST_URL]);
+    assert.equal(places.size, 9);
+    const reopened = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage, update: false });
+    assert.equal(reopened.dataVersion, dataVersion(2));
+
+    // An app whose bundled copy is newer than the latest release keeps it.
+    const bundled = makeRelease({ n: 3 });
+    const fromBundle = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, bundled: { manifest: bundled.manifestBytes, places: bundled.placesGz, merged: bundled.mergedGz }, update: false });
+    server.publish(release2());
+    server.requests.length = 0;
+    assert.deepEqual(await fromBundle.update(), { status: "older_release", dataVersion: dataVersion(3) });
+    assert.deepEqual(server.requests, [MANIFEST_URL]);
+    assert.equal(fromBundle.info.source, "bundled");
+  });
+
   it("keeps the open release when the network fails", async () => {
     const { server, places } = await openRelease1();
     server.publish(release2());

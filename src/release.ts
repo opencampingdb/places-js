@@ -97,6 +97,73 @@ export function parseManifest(value: unknown): Manifest {
   return manifest;
 }
 
+const DATA_VERSION_TIME = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z-/;
+
+/**
+ * When a release was made, in milliseconds since 1970: the commit time its
+ * `data_version` starts with (`<yyyymmdd>T<hhmmss>Z-<short sha>`, as the
+ * feedback SDK reads it), else its `generated` time, else undefined.
+ */
+export function releaseTime(dataVersion: string, generated?: string | null): number | undefined {
+  const match = DATA_VERSION_TIME.exec(dataVersion);
+  if (match) {
+    const [year, month, day, hour, minute, second] = match.slice(1, 7).map(Number) as [number, number, number, number, number, number];
+    const ms = Date.UTC(year, month - 1, day, hour, minute, second);
+    const back = new Date(ms);
+    // Date.UTC rolls over parts out of range (month 13, 25 o'clock), so read them back to refuse those.
+    if (back.getUTCFullYear() === year && back.getUTCMonth() === month - 1 && back.getUTCDate() === day && back.getUTCHours() === hour && back.getUTCMinutes() === minute && back.getUTCSeconds() === second) return ms;
+  }
+  const time = generated ? Date.parse(generated) : NaN;
+  return Number.isNaN(time) ? undefined : time;
+}
+
+/**
+ * Whether release `a` was made before release `b`. A release whose time
+ * cannot be read is never older, nor is any release older than one whose
+ * time cannot be read.
+ */
+export function isOlderRelease(a: { data_version: string; generated?: string | null | undefined }, b: { data_version: string; generated?: string | null | undefined }): boolean {
+  const aTime = releaseTime(a.data_version, a.generated);
+  const bTime = releaseTime(b.data_version, b.generated);
+  return aTime !== undefined && bTime !== undefined && aTime < bTime;
+}
+
+/** Where a release's files are downloaded from: a host and a path ending in "/". */
+export interface Downloads {
+  host: string;
+  path: string;
+}
+
+// Checked as text, not with URL, whose support varies across React Native versions.
+const HTTPS_URL = /^https:\/\/([^\s/?#@\\]+)(\/[^\s?#\\]*)?(?:[?#]\S*)?$/i;
+// Parts of a path that a fetch could resolve or decode to somewhere else.
+const UNSAFE_PATH = /\.\.|%2e|%2f|%5c|(?:^|\/)\.(?:\/|$)/i;
+
+/**
+ * The release downloads a file url sits in: its host and its path without
+ * the last two parts (the release tag and the file). For GitHub that is
+ * `https://github.com/<owner>/<repo>/releases/download/`. A shorter path, as
+ * a mirror serving every file from one folder has, gives "/". Undefined when
+ * the url is not https, names a user, or has a path a fetch could resolve to
+ * another folder.
+ */
+export function downloadsOf(url: string): Downloads | undefined {
+  const match = HTTPS_URL.exec(url);
+  if (!match) return undefined;
+  const path = match[2] ?? "/";
+  if (UNSAFE_PATH.test(path)) return undefined;
+  const parts = path.split("/").slice(1, -2);
+  return { host: match[1]!.toLowerCase(), path: `/${parts.map((part) => `${part}/`).join("")}` };
+}
+
+/** Whether a file url is https and under `home`, with no part that could take a fetch outside it. */
+export function underDownloads(url: string, home: Downloads): boolean {
+  const match = HTTPS_URL.exec(url);
+  if (!match || match[1]!.toLowerCase() !== home.host) return false;
+  const path = match[2] ?? "/";
+  return path.startsWith(home.path) && !UNSAFE_PATH.test(path);
+}
+
 /** Throws unless `bytes` has the manifest's length and SHA-256. */
 export async function verify(bytes: Uint8Array, entry: ManifestFile, digest?: Sha256): Promise<void> {
   if (bytes.length !== entry.bytes) {

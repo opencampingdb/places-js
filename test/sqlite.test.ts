@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readdirSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
@@ -229,6 +229,142 @@ describe("the SQLite backend", { skip }, () => {
     const left = readdirSync(folder).sort();
     assert.ok(left.includes("notes.txt"));
     assert.deepEqual(left.filter((f) => f.startsWith("ocdb-") || f.startsWith("download-") || f.startsWith("changeset-")).length, 1);
+  });
+
+  it("never moves back to an older release, and keeps a newer bundled copy", async () => {
+    const server = fakeServer();
+    const two = publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));
+    const folder = temporaryFolder();
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch) });
+    // A stale, replayed or re-pointed "latest" manifest names release 1, with a changeset back to it.
+    publish(server, makeSqliteRelease({ n: 1, from: [two] }));
+    server.requests.length = 0;
+    assert.deepEqual(await places.update(), { status: "older_release", dataVersion: dataVersion(2) });
+    assert.deepEqual(server.requests, [MANIFEST_URL]);
+    assert.equal(places.size, 9);
+    assert.equal((await reopen(folder, server, { update: false })).dataVersion, dataVersion(2));
+
+    // The bundled copy is newer than the latest release: it stays, and its file is not deleted.
+    const bundledFolder = temporaryFolder();
+    const bundled = makeSqliteRelease({ n: 3 });
+    const fromBundle = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(bundledFolder, server.fetch, { bundled }), update: false });
+    server.requests.length = 0;
+    assert.deepEqual(await fromBundle.update(), { status: "older_release", dataVersion: dataVersion(3) });
+    assert.deepEqual(server.requests, [MANIFEST_URL]);
+    assert.equal(fromBundle.size, 8);
+    assert.equal((await reopen(bundledFolder, server, { update: false })).dataVersion, dataVersion(3));
+  });
+
+  it("does not download a whole database again when it did not hold the manifest's release, until the manifest changes", async () => {
+    const { server, folder, places } = await openFirst(3);
+    // The database holds release 2, the manifest names release 3.
+    const wrong = publish(server, makeSqliteRelease({ n: 2, places: release2Places(), edit: (m) => (m.data_version = dataVersion(3)) }));
+    const first = await places.update();
+    assert.equal(first.status, "failed");
+    assert.equal(first.reason, "parse");
+    assert.deepEqual(server.requests, [MANIFEST_URL, wrong.databaseUrl]);
+
+    server.requests.length = 0;
+    const second = await places.update();
+    assert.equal(second.status, "failed");
+    assert.equal(second.reason, "parse");
+    assert.match(second.message ?? "", /not downloaded again until the manifest changes/);
+    assert.deepEqual(server.requests, [MANIFEST_URL]);
+
+    // After a restart too.
+    server.requests.length = 0;
+    const restarted = await reopen(folder, server, { update: false });
+    assert.equal((await restarted.update()).status, "failed");
+    assert.deepEqual(server.requests, [MANIFEST_URL]);
+
+    // A new manifest is tried.
+    const fixed = publish(server, makeSqliteRelease({ n: 4, places: release2Places() }));
+    server.requests.length = 0;
+    assert.deepEqual(await restarted.update(), { status: "updated", dataVersion: dataVersion(4), stored: true });
+    assert.deepEqual(server.requests, [MANIFEST_URL, fixed.databaseUrl]);
+  });
+
+  it("downloads the whole database again after a download that stopped short", async () => {
+    const { server, places } = await openFirst(3);
+    const next = publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));
+    const full = next.files.get(next.databaseUrl)!;
+    server.serve(next.databaseUrl, full.slice(0, 100));
+    const first = await places.update();
+    assert.equal(first.reason, "checksum");
+    server.serve(next.databaseUrl, full);
+    server.requests.length = 0;
+    assert.equal((await places.update()).status, "updated");
+    assert.deepEqual(server.requests, [MANIFEST_URL, next.databaseUrl]);
+  });
+
+  it("answers format_unsupported for a database whose release row is of a format or layout it does not read, and does not download it again", async () => {
+    for (const edits of [
+      { formatVersion: 14, edit: (m: Record<string, any>) => (m.format_version = 13) },
+      { layout: 5, edit: (m: Record<string, any>) => (m.layout_version = 3) },
+    ]) {
+      const { server, places } = await openFirst(3);
+      const next = publish(server, makeSqliteRelease({ n: 2, ...edits }));
+      const result = await places.update();
+      assert.equal(result.status, "format_unsupported", JSON.stringify(result));
+      assert.equal(result.dataVersion, dataVersion(1));
+      assert.deepEqual(server.requests, [MANIFEST_URL, next.databaseUrl]);
+      server.requests.length = 0;
+      assert.equal((await places.update()).status, "format_unsupported");
+      assert.deepEqual(server.requests, [MANIFEST_URL]);
+      assert.equal(places.size, 8);
+    }
+  });
+
+  it("tries the stored database again when it does not open, and never deletes it for an older bundled copy", async () => {
+    const server = fakeServer();
+    publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));
+    const folder = temporaryFolder();
+    await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch) });
+    server.setOffline(true);
+    const bundled = makeSqliteRelease({ n: 1 });
+    const stored = JSON.parse(readFileSync(join(folder, "database.json"), "utf8")).file as string;
+
+    // Locked once: the second try opens it.
+    let fails = 1;
+    const once = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { bundled, failOpen: (file) => file === stored && fails-- > 0 }), update: false });
+    assert.equal(once.dataVersion, dataVersion(2));
+    assert.equal(once.info.source, "storage");
+
+    // Locked every time: the bundled copy opens, but the newer stored file stays, and stays named.
+    const locked = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { bundled, failOpen: (file) => file === stored }), update: false });
+    assert.equal(locked.dataVersion, dataVersion(1));
+    assert.ok(readdirSync(folder).includes(stored));
+    assert.equal(JSON.parse(readFileSync(join(folder, "database.json"), "utf8")).file, stored);
+
+    const later = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { bundled }), update: false });
+    assert.equal(later.dataVersion, dataVersion(2));
+    assert.equal(later.info.source, "storage");
+  });
+
+  it("never fetches a changeset from outside the release downloads the database is in", async () => {
+    const outside = [
+      "https://elsewhere.example.net/releases/data-20261202T000000Z/changeset.bin.gz",
+      "https://example.org/other/data-20261202T000000Z/changeset.bin.gz",
+      "https://example.org/releases/data-20261202T000000Z/../../other/changeset.bin.gz",
+      "https://example.org/releases/%2E%2E/other/changeset.bin.gz",
+    ];
+    for (const url of outside) {
+      const { server, release, places, host } = await openFirst(3);
+      const next = makeSqliteRelease({ n: 2, places: release2Places(), from: [release] });
+      server.serve(url, next.files.get(next.changesetUrls[0]!)!);
+      next.manifest.changesets[0].url = url;
+      next.manifestBytes = new TextEncoder().encode(JSON.stringify(next.manifest));
+      publish(server, next);
+      assert.equal((await places.update()).status, "updated", url);
+      assert.deepEqual(server.requests, [MANIFEST_URL, next.databaseUrl], url);
+      assert.deepEqual(host.log.applied, [], url);
+    }
+  });
+
+  it("refuses a manifest url that is not https", async () => {
+    const server = fakeServer();
+    await assert.rejects(openPlaces({ fetch: server.fetch, manifestUrl: "http://example.org/manifest.json", sqlite: nodeSqliteHost(temporaryFolder(), server.fetch) }), TypeError);
+    assert.deepEqual(server.requests, []);
   });
 
   it("refuses storage, bundled, gunzip and sha256 alongside sqlite", async () => {

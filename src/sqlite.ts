@@ -15,7 +15,20 @@ import {
   type UpdateFailure,
   type UpdateResult,
 } from "./places.js";
-import { ReleaseError, SUPPORTED_FORMAT_VERSION, decodeText, encodeText, parseManifest, type Manifest, type ManifestFile } from "./release.js";
+import {
+  ReleaseError,
+  SUPPORTED_FORMAT_VERSION,
+  decodeText,
+  downloadsOf,
+  encodeText,
+  isOlderRelease,
+  parseManifest,
+  releaseTime,
+  underDownloads,
+  type Downloads,
+  type Manifest,
+  type ManifestFile,
+} from "./release.js";
 import type { ReleaseStorage } from "./storage.js";
 
 /** The database layouts (`layout_version`) this package reads. A release of any other layout is refused. */
@@ -79,7 +92,7 @@ export interface SqliteHost extends ReleaseStorage {
 /** What openPlaces shares with the SQLite backend. */
 export interface Network {
   get(url: string, signal?: AbortSignal): Promise<Uint8Array>;
-  fileUrl(entry: ManifestFile): string;
+  fileUrl(entry: ManifestFile, home: Downloads): string;
   manifestUrl: string;
 }
 
@@ -87,6 +100,13 @@ export interface Network {
 const POINTER_KEY = "database.json";
 /** The manifest whose changesets failed to apply: its whole database is taken without trying them again. */
 const APPLY_FAILED_KEY = "apply-failed.txt";
+/**
+ * The manifest whose whole database, downloaded in full and checked, did not
+ * hold its release or held one of a format or layout this package does not
+ * read, as `<parse or format> <data_version> <database sha256>`: it is not
+ * downloaded again until the manifest changes.
+ */
+const DATABASE_FAILED_KEY = "database-failed.txt";
 const isDatabaseFile = (name: string) => /^ocdb-[A-Za-z0-9_-]+\.db$/.test(name);
 /** Files this backend makes and may tidy away: databases, their journals and temporary downloads. */
 const isOwnFile = (name: string) => /^(ocdb-[A-Za-z0-9_-]+\.db(-journal|-wal|-shm)?|download-.*|changeset-.*)$/.test(name);
@@ -114,6 +134,8 @@ interface DatabaseManifest {
   manifest: Manifest;
   layout: number | null;
   database: (ManifestFile & { unpackedBytes?: number }) | null;
+  /** The release downloads the database is in, or null when its url is not https. */
+  home: Downloads | null;
   changesets: Changeset[];
 }
 
@@ -133,7 +155,12 @@ function fileOf(value: unknown): ManifestFile | null {
   return { file, url, sha256, bytes: bytes as number };
 }
 
-/** Reads the database entries of a manifest. Changeset entries that are not well formed are left out. */
+/**
+ * Reads the database entries of a manifest. Changeset entries that are not
+ * well formed, or whose url is not under the release downloads the database
+ * is in, are left out, so a bad entry cannot send the app to another host or
+ * repository.
+ */
 export function databaseManifest(value: unknown): DatabaseManifest {
   const manifest = parseManifest(value);
   const raw = manifest.raw;
@@ -141,14 +168,15 @@ export function databaseManifest(value: unknown): DatabaseManifest {
   const file = fileOf(raw.database);
   const unpacked = isRecord(raw.database) ? unpackedOf(raw.database.unpacked_bytes) : undefined;
   const database = file ? { ...file, ...(unpacked === undefined ? {} : { unpackedBytes: unpacked }) } : null;
+  const home = database ? (downloadsOf(database.url) ?? null) : null;
   const changesets: Changeset[] = [];
   for (const entry of Array.isArray(raw.changesets) ? (raw.changesets as unknown[]) : []) {
     const f = fileOf(entry);
-    if (!f || !isRecord(entry) || typeof entry.from !== "string" || typeof entry.to !== "string") continue;
+    if (!f || !home || !underDownloads(f.url, home) || !isRecord(entry) || typeof entry.from !== "string" || typeof entry.to !== "string") continue;
     const size = unpackedOf(entry.unpacked_bytes);
     changesets.push({ ...f, from: entry.from, to: entry.to, day: entry.day === true, ...(size === undefined ? {} : { unpackedBytes: size }) });
   }
-  return { manifest, layout, database, changesets };
+  return { manifest, layout, database, home, changesets };
 }
 
 /**
@@ -215,10 +243,7 @@ function releaseRow(conn: SqliteConnection): ReleaseRow {
   };
 }
 
-const timeOf = (generated: string | null | undefined) => {
-  const time = generated ? Date.parse(generated) : NaN;
-  return Number.isNaN(time) ? -Infinity : time;
-};
+const timeOf = (release: { data_version: string; generated?: string | null | undefined }) => releaseTime(release.data_version, release.generated) ?? -Infinity;
 
 /** One open database file. */
 interface Open {
@@ -282,27 +307,39 @@ async function step<T>(reason: UpdateFailure, run: () => Promise<T>): Promise<T>
   }
 }
 
+/** A downloaded database whose release row is of a format or layout this package does not read. */
+class Unsupported extends Error {}
+
 function stopIfAborted(signal?: AbortSignal) {
   if (signal?.aborted) throw new Stop("network", "the update was stopped");
 }
 
 /** openPlaces with a SQLite host: see `OpenOptions.sqlite`. */
 export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, net: Network): Promise<Places> {
-  /** Opens a database file and reads its release row, or null when it cannot be read. */
-  async function openFile(file: string, source: ReleaseInfo["source"]): Promise<Open | null> {
-    let conn: SqliteConnection;
-    try {
-      conn = await host.open(file);
-    } catch {
-      return null;
-    }
+  /**
+   * Opens a database file and reads its release row. Throws a ReleaseError
+   * when the row is missing or of a format or layout this package does not
+   * read, and the host's error when the file does not open or read.
+   */
+  async function openOnce(file: string, source: ReleaseInfo["source"]): Promise<Open> {
+    const conn = await host.open(file);
     try {
       const release = releaseRow(conn);
       const cells = conn.all("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'places_cells'").length > 0;
       return { conn, file, release, source, cells };
-    } catch {
+    } catch (error) {
       await conn.close().catch(() => {});
-      return null;
+      throw error;
+    }
+  }
+
+  /** `openOnce`, tried a second time when the host fails, as a database that is locked for a moment can make it. */
+  async function openFile(file: string, source: ReleaseInfo["source"]): Promise<Open> {
+    try {
+      return await openOnce(file, source);
+    } catch (error) {
+      if (error instanceof ReleaseError) throw error;
+      return await openOnce(file, source);
     }
   }
 
@@ -326,36 +363,46 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
     }
   }
 
-  /** Removes every file of ours but the open database. */
-  async function tidy(keep: string) {
+  /** Removes every file of ours but those named in `keep`. */
+  async function tidy(keep: readonly string[]) {
     let names: string[];
     try {
       names = await host.list();
     } catch {
       return;
     }
-    for (const name of names) if (isOwnFile(name) && name !== keep && !name.startsWith(`${keep}-`)) await removeQuietly(name);
+    for (const name of names) if (isOwnFile(name) && !keep.some((file) => name === file || name.startsWith(`${file}-`))) await removeQuietly(name);
   }
 
   // The stored copy, then the bundled one when it is newer.
   let open: Open | null = null;
   const storedFile = await pointer();
-  if (storedFile) open = await openFile(storedFile, "storage");
+  // A stored database that is there but did not open: it may be newer than the bundled
+  // copy, so it stays, and stays named, for the next launch to try again.
+  let unopened: string | null = null;
+  if (storedFile) {
+    try {
+      open = await openFile(storedFile, "storage");
+    } catch (error) {
+      const refused = error instanceof ReleaseError && error.problem === "format";
+      if (!refused && (await host.list().catch(() => [] as string[])).includes(storedFile)) unopened = storedFile;
+    }
+  }
   let bundleError: unknown = null;
   if (host.bundled) {
     try {
       const bundled = host.bundled;
       const manifest = databaseManifest(bundled.manifest instanceof Uint8Array ? decodeText(bundled.manifest) : bundled.manifest);
-      if (!open || timeOf(manifest.manifest.generated) > timeOf(open.release.generated)) {
+      if (!open || timeOf(manifest.manifest) > timeOf(open.release)) {
         const file = newDatabaseName();
         await bundled.copyTo(file);
-        const copy = await openFile(file, "bundled");
+        const copy = await openFile(file, "bundled").catch(() => null);
         if (!copy) {
           await removeQuietly(file);
           throw new ReleaseError("parse", "the bundled database could not be read");
         }
         try {
-          await writePointer(file);
+          if (unopened === null) await writePointer(file);
         } catch {
           // Opened all the same; the next launch copies it again.
         }
@@ -368,33 +415,40 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
   }
 
   let lastUpdate: UpdateResult | null = null;
-  let applyFailed: string | null | undefined;
 
-  async function readApplyFailed(): Promise<string | null> {
-    if (applyFailed === undefined) {
-      try {
-        const bytes = await host.read(APPLY_FAILED_KEY);
-        applyFailed = bytes ? decodeText(bytes) : null;
-      } catch {
-        applyFailed = null;
-      }
-    }
-    return applyFailed;
+  /** A small value kept in a file of the folder, and in memory once read. */
+  function remembered(key: string) {
+    let value: string | null | undefined;
+    return {
+      async read(): Promise<string | null> {
+        if (value === undefined) {
+          try {
+            const bytes = await host.read(key);
+            value = bytes ? decodeText(bytes) : null;
+          } catch {
+            value = null;
+          }
+        }
+        return value;
+      },
+      async write(next: string | null) {
+        if (value === next) return;
+        value = next;
+        try {
+          if (next === null) await host.remove(key);
+          else await host.write(key, encodeText(next));
+        } catch {
+          // Kept in memory: at worst the work is tried once more after a restart.
+        }
+      },
+    };
   }
-  async function writeApplyFailed(value: string | null) {
-    if (applyFailed === value) return;
-    applyFailed = value;
-    try {
-      if (value === null) await host.remove(APPLY_FAILED_KEY);
-      else await host.write(APPLY_FAILED_KEY, encodeText(value));
-    } catch {
-      // Kept in memory: at worst the changesets are tried once more after a restart.
-    }
-  }
+  const applyFailed = remembered(APPLY_FAILED_KEY);
+  const databaseFailed = remembered(DATABASE_FAILED_KEY);
 
   /** Downloads a file to `name` and checks its size and SHA-256 against the manifest. */
-  async function fetchChecked(entry: ManifestFile, name: string, signal?: AbortSignal) {
-    const url = await step("manifest", async () => net.fileUrl(entry));
+  async function fetchChecked(entry: ManifestFile, home: Downloads, name: string, signal?: AbortSignal) {
+    const url = await step("manifest", async () => net.fileUrl(entry, home));
     await step("network", () => host.download(url, name, signal));
     stopIfAborted(signal);
     const found = await step("storage", () => host.check(name));
@@ -402,18 +456,36 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
     if (found.sha256.toLowerCase() !== entry.sha256) throw new Stop("checksum", `${entry.file} has SHA-256 ${found.sha256}, the manifest says ${entry.sha256}`);
   }
 
-  /** Downloads, checks, unpacks and opens the whole database of a manifest. The caller makes it current. */
-  async function downloadWhole(m: DatabaseManifest, database: ManifestFile, signal?: AbortSignal): Promise<Open> {
+  /**
+   * Downloads, checks, unpacks and opens the whole database of a manifest.
+   * The caller makes it current. A database that checks out against the
+   * manifest but does not hold its release, or holds one of a format or
+   * layout this package does not read, is remembered under `failedKey`, so
+   * it is not downloaded again until the manifest changes. A download that
+   * fails its size or SHA-256, as one that stopped short does, is not.
+   */
+  async function downloadWhole(m: DatabaseManifest, database: ManifestFile, home: Downloads, failedKey: string, signal?: AbortSignal): Promise<Open> {
     const file = newDatabaseName();
     const DOWNLOAD = `download-${file}.gz`;
     try {
-      await fetchChecked(database, DOWNLOAD, signal);
+      await fetchChecked(database, home, DOWNLOAD, signal);
       await step("gunzip", () => host.gunzip(DOWNLOAD, file));
       await removeQuietly(DOWNLOAD);
-      const next = await openFile(file, "download");
-      if (!next) throw new Stop("parse", "the downloaded database could not be read, or is of a layout or format this package does not read");
+      let next: Open;
+      try {
+        next = await openFile(file, "download");
+      } catch (error) {
+        if (!(error instanceof ReleaseError)) throw new Stop("parse", `the downloaded database could not be read: ${message(error)}`);
+        if (error.problem === "format") {
+          await databaseFailed.write(`format ${failedKey}`);
+          throw new Unsupported(error.message);
+        }
+        await databaseFailed.write(`parse ${failedKey}`);
+        throw new Stop("parse", error.message);
+      }
       if (next.release.data_version !== m.manifest.data_version) {
         await next.conn.close().catch(() => {});
+        await databaseFailed.write(`parse ${failedKey}`);
         throw new Stop("parse", `the downloaded database holds ${next.release.data_version}, the manifest names ${m.manifest.data_version}`);
       }
       return next;
@@ -425,14 +497,14 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
   }
 
   /** Downloads and checks each changeset on a path, gunzipped. */
-  async function fetchPath(path: readonly Changeset[], signal?: AbortSignal): Promise<Uint8Array[]> {
+  async function fetchPath(path: readonly Changeset[], home: Downloads, signal?: AbortSignal): Promise<Uint8Array[]> {
     const chain: Uint8Array[] = [];
     const run = newDatabaseName().slice(5, -3);
     for (const [i, entry] of path.entries()) {
       const packed = `changeset-${run}-${i}.gz`;
       const unpacked = `changeset-${run}-${i}.bin`;
       try {
-        await fetchChecked(entry, packed, signal);
+        await fetchChecked(entry, home, packed, signal);
         await step("gunzip", () => host.gunzip(packed, unpacked));
         const bytes = await step("storage", () => host.read(unpacked));
         if (!bytes) throw new Stop("storage", `${entry.file} was not kept`);
@@ -446,9 +518,9 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
   }
 
   /**
-   * Fetches the manifest and, when its data_version is not the open one's,
-   * moves to that release: by changesets when there is a path, else by the
-   * whole database. Never throws.
+   * Fetches the manifest and, when it names a release newer than the open
+   * one, or the open one in another layout, moves to that release: by
+   * changesets when there is a path, else by the whole database. Never throws.
    */
   async function runUpdate(signal?: AbortSignal): Promise<UpdateResult> {
     try {
@@ -479,17 +551,22 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
       return { status: "format_unsupported", dataVersion: dataVersion(), message: `layout_version ${String(m.layout)} is not one this package reads (${SUPPORTED_LAYOUT_VERSIONS.join(", ")})` };
     }
     if (!m.database) return { status: "failed", dataVersion: dataVersion(), reason: "manifest", message: "the manifest has no database" };
+    if (!m.home) return { status: "failed", dataVersion: dataVersion(), reason: "manifest", message: "the manifest's database url is not https" };
     if (current && m.manifest.data_version === current.release.data_version && m.layout === current.release.layout_version) return { status: "up_to_date", dataVersion: dataVersion() };
+    // An older release marked latest (a stale, replayed or re-pointed manifest) is never taken:
+    // it would bring back what later releases changed or took out.
+    if (current && isOlderRelease(m.manifest, current.release)) return { status: "older_release", dataVersion: dataVersion() };
     const database = m.database;
+    const home = m.home;
     const failedKey = `${m.manifest.data_version} ${database.sha256}`;
     let applyError: string | undefined;
     try {
       // Changesets, when the open database is of the manifest's layout and a short enough path leads to the manifest's release.
       const from = current;
-      const path = from && from.release.layout_version === m.layout && (await readApplyFailed()) !== failedKey ? changesetPath(m.changesets, from.release.data_version, m.manifest.data_version) : null;
+      const path = from && from.release.layout_version === m.layout && (await applyFailed.read()) !== failedKey ? changesetPath(m.changesets, from.release.data_version, m.manifest.data_version) : null;
       let next: Open | null = null;
       if (from && path && takesPath(path, database)) {
-        const chain = await fetchPath(path, signal);
+        const chain = await fetchPath(path, home, signal);
         stopIfAborted(signal);
         // Applied to a copy, so the open file is never written while the app reads it, and
         // stays the last good copy until the new one is checked and named.
@@ -502,10 +579,10 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
             // An apply that fails once fails the same way again, so this manifest's whole
             // database is taken now and on later runs.
             applyError = message(error);
-            await writeApplyFailed(failedKey);
+            await applyFailed.write(failedKey);
           }
           if (applyError === undefined) {
-            const applied = await openFile(file, "download");
+            const applied = await openFile(file, "download").catch(() => null);
             // A chain that led anywhere but the manifest's release starts again from the whole database.
             if (applied && applied.release.data_version === m.manifest.data_version) next = applied;
             else await applied?.conn.close().catch(() => {});
@@ -514,7 +591,17 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
           if (!next) await removeQuietly(file);
         }
       }
-      next ??= await downloadWhole(m, database, signal);
+      if (!next) {
+        const held = await databaseFailed.read();
+        const extra = applyError === undefined ? "" : ` (after the changesets did not apply: ${applyError})`;
+        if (held === `parse ${failedKey}`) {
+          return { status: "failed", dataVersion: dataVersion(), reason: "parse", message: `an earlier update found this manifest's database does not hold ${m.manifest.data_version} (or has no release row), so it is not downloaded again until the manifest changes${extra}` };
+        }
+        if (held === `format ${failedKey}`) {
+          return { status: "format_unsupported", dataVersion: dataVersion(), message: `an earlier update found this manifest's database is of a format or layout this package does not read, so it is not downloaded again until the manifest changes${extra}` };
+        }
+        next = await downloadWhole(m, database, home, failedKey, signal);
+      }
       const previous = current;
       current = next;
       let storageError: string | undefined;
@@ -528,14 +615,16 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
         // Kept when the pointer still names it, for the next launch.
         if (storageError === undefined) await removeQuietly(previous.file);
       }
-      await writeApplyFailed(null);
+      await applyFailed.write(null);
+      await databaseFailed.write(null);
       const why = [applyError === undefined ? null : `the changesets did not apply (${applyError}), so the whole database was downloaded`, storageError ?? null].filter((text) => text !== null);
       const result: UpdateResult = { status: "updated", dataVersion: next.release.data_version, stored: storageError === undefined };
       if (why.length > 0) result.message = why.join("; ");
       return result;
     } catch (error) {
-      const stop = error instanceof Stop ? error : new Stop("parse", message(error));
       const extra = applyError === undefined ? "" : ` (after the changesets did not apply: ${applyError})`;
+      if (error instanceof Unsupported) return { status: "format_unsupported", dataVersion: dataVersion(), message: error.message + extra };
+      const stop = error instanceof Stop ? error : new Stop("parse", message(error));
       return { status: "failed", dataVersion: dataVersion(), reason: stop.reason, message: stop.message + extra };
     }
   }
@@ -550,7 +639,7 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
     }
   }
   const opened: Open = current;
-  await tidy(opened.file);
+  await tidy(unopened !== null && (await pointer()) === unopened ? [opened.file, unopened] : [opened.file]);
   const now = () => current ?? opened;
 
   function parse(record: unknown): Place {
