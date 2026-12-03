@@ -359,7 +359,22 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
     }
   }
 
-  const writePointer = (file: string) => host.write(POINTER_KEY, encodeText(JSON.stringify({ file })));
+  // The pointer names the stored file and, from 0.2.0, its release, so a file that later does
+  // not open can still be compared with what a manifest offers.
+  const writePointer = (file: string, release: ReleaseRow) =>
+    host.write(POINTER_KEY, encodeText(JSON.stringify({ file, data_version: release.data_version, generated: release.generated })));
+
+  /** The release the pointer says its file holds, when it says. */
+  async function pointerRelease(): Promise<{ data_version: string; generated: string | null } | null> {
+    try {
+      const bytes = await host.read(POINTER_KEY);
+      const value = bytes ? (JSON.parse(decodeText(bytes)) as { data_version?: unknown; generated?: unknown }) : null;
+      if (!value || typeof value.data_version !== "string") return null;
+      return { data_version: value.data_version, generated: typeof value.generated === "string" ? value.generated : null };
+    } catch {
+      return null;
+    }
+  }
 
   async function removeQuietly(file: string) {
     try {
@@ -390,12 +405,16 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
   // the next launch to try again. One of a format this package does not read, or that is not a
   // readable database at all, is let go, so the bundled copy is named and the file tidied away.
   let unopened: string | null = null;
+  let unopenedRelease: { data_version: string; generated: string | null } | null = null;
   if (storedFile) {
     try {
       open = await openFile(storedFile, "storage");
     } catch (error) {
       const refused = error instanceof ReleaseError && error.problem === "format";
-      if (!refused && !isBroken(error) && (await host.list().catch(() => [] as string[])).includes(storedFile)) unopened = storedFile;
+      if (!refused && !isBroken(error) && (await host.list().catch(() => [] as string[])).includes(storedFile)) {
+        unopened = storedFile;
+        unopenedRelease = await pointerRelease();
+      }
     }
   }
   let bundleError: unknown = null;
@@ -414,7 +433,7 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
           throw new ReleaseError("parse", "the bundled database could not be read");
         }
         try {
-          if (unopened === null) await writePointer(file);
+          if (unopened === null) await writePointer(file, copy.release);
         } catch {
           // Opened all the same; the next launch copies it again.
         }
@@ -541,7 +560,10 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
       // A stored file that did not open stays named until an update moves to a newer release:
       // a manifest that offers nothing newer than the open copy says nothing about that file,
       // which may be newer than both (a stale or replayed manifest).
-      if (result.status === "updated") unopened = null;
+      if (result.status === "updated") {
+        unopened = null;
+        unopenedRelease = null;
+      }
       return result;
     } finally {
       await markChecked(host);
@@ -572,6 +594,10 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
     // An older release marked latest (a stale, replayed or re-pointed manifest) is never taken:
     // it would bring back what later releases changed or took out.
     if (current && isOlderRelease(m.manifest, current.release)) return { status: "older_release", dataVersion: dataVersion() };
+    // Nor one no newer than a stored file that did not open: taking it would name it in place of that file.
+    if (unopenedRelease && (m.manifest.data_version === unopenedRelease.data_version || isOlderRelease(m.manifest, unopenedRelease))) {
+      return { status: "older_release", dataVersion: dataVersion() };
+    }
     const database = m.database;
     const home = m.home;
     const failedKey = `${m.manifest.data_version} ${database.sha256}`;
@@ -624,7 +650,7 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
       current = next;
       let storageError: string | undefined;
       try {
-        await writePointer(next.file);
+        await writePointer(next.file, next.release);
       } catch (error) {
         storageError = message(error);
       }

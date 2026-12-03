@@ -407,6 +407,25 @@ describe("the SQLite backend", { skip }, () => {
     }
   });
 
+  it("does not take a stale manifest newer than the bundled copy but older than a stored file that does not open", async () => {
+    const server = fakeServer();
+    publish(server, makeSqliteRelease({ n: 4, places: release2Places() }));
+    const folder = temporaryFolder();
+    await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch) });
+    const stored = JSON.parse(readFileSync(join(folder, "database.json"), "utf8")).file as string;
+    publish(server, makeSqliteRelease({ n: 2 }));
+    const bundled = makeSqliteRelease({ n: 1 });
+    const locked = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { bundled, failOpen: (file) => file === stored }), update: false });
+    assert.equal(locked.info.source, "bundled");
+    assert.equal((await locked.update()).status, "older_release");
+    assert.equal(JSON.parse(readFileSync(join(folder, "database.json"), "utf8")).file, stored);
+
+    server.setOffline(true);
+    const later = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { bundled }), update: false });
+    assert.equal(later.info.source, "storage");
+    assert.equal(later.dataVersion, dataVersion(4));
+  });
+
   it("lets a stored file that does not open go once an update moves to a newer release", async () => {
     const server = fakeServer();
     publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));
