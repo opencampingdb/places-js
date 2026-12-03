@@ -381,31 +381,50 @@ describe("the SQLite backend", { skip }, () => {
     }
   });
 
-  it("names the open copy and removes a stored file that does not open once an update answers up_to_date or older_release", async () => {
+  it("keeps a newer stored file that does not open named when an update offers nothing newer", async () => {
     for (const { bundledN, manifestN, status } of [
       { bundledN: 1, manifestN: 1, status: "up_to_date" },
       { bundledN: 3, manifestN: 1, status: "older_release" },
     ]) {
       const server = fakeServer();
-      publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));
+      publish(server, makeSqliteRelease({ n: 4, places: release2Places() }));
       const folder = temporaryFolder();
       await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch) });
       const stored = JSON.parse(readFileSync(join(folder, "database.json"), "utf8")).file as string;
+      // A stale manifest, older than the stored copy.
       publish(server, makeSqliteRelease({ n: manifestN }));
       const bundled = makeSqliteRelease({ n: bundledN });
       const locked = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { bundled, failOpen: (file) => file === stored }), update: false });
       assert.equal(locked.info.source, "bundled");
       assert.equal((await locked.update()).status, status);
-      const named = JSON.parse(readFileSync(join(folder, "database.json"), "utf8")).file as string;
-      assert.notEqual(named, stored, status);
-      assert.ok(!readdirSync(folder).includes(stored), status);
-      assert.deepEqual(readdirSync(folder).filter((f) => f.endsWith(".db")), [named], status);
+      assert.equal(JSON.parse(readFileSync(join(folder, "database.json"), "utf8")).file, stored, status);
+      assert.ok(readdirSync(folder).includes(stored), status);
 
       server.setOffline(true);
       const later = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { bundled }), update: false });
       assert.equal(later.info.source, "storage", status);
-      assert.equal(later.dataVersion, dataVersion(bundledN), status);
+      assert.equal(later.dataVersion, dataVersion(4), status);
     }
+  });
+
+  it("lets a stored file that does not open go once an update moves to a newer release", async () => {
+    const server = fakeServer();
+    publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));
+    const folder = temporaryFolder();
+    await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch) });
+    const stored = JSON.parse(readFileSync(join(folder, "database.json"), "utf8")).file as string;
+    publish(server, makeSqliteRelease({ n: 3 }));
+    const bundled = makeSqliteRelease({ n: 1 });
+    const locked = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { bundled, failOpen: (file) => file === stored }), update: false });
+    assert.equal((await locked.update()).status, "updated");
+    const named = JSON.parse(readFileSync(join(folder, "database.json"), "utf8")).file as string;
+    assert.notEqual(named, stored);
+
+    server.setOffline(true);
+    const later = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { bundled }), update: false });
+    assert.equal(later.info.source, "storage");
+    assert.equal(later.dataVersion, dataVersion(3));
+    assert.ok(!readdirSync(folder).includes(stored));
   });
 
   it("keeps the stored file the pointer names when the pointer to a newer bundled copy cannot be written", async () => {

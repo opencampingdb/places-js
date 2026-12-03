@@ -538,17 +538,10 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
     try {
       const result = await checkOnce(signal);
       lastUpdate = result;
-      // The open copy is as new as the release offers, so a stored file that did not open
-      // is not waited for: the open copy is named and the other file tidied away.
-      if (unopened !== null && current && (result.status === "up_to_date" || result.status === "older_release")) {
-        try {
-          await writePointer(current.file);
-          unopened = null;
-          await tidy([current.file]);
-        } catch {
-          // Tried again after the next check.
-        }
-      }
+      // A stored file that did not open stays named until an update moves to a newer release:
+      // a manifest that offers nothing newer than the open copy says nothing about that file,
+      // which may be newer than both (a stale or replayed manifest).
+      if (result.status === "updated") unopened = null;
       return result;
     } finally {
       await markChecked(host);
