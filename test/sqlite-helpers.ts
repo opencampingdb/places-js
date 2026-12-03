@@ -253,6 +253,9 @@ export function nodeSqliteHost(folder: string, fetch: FetchLike, options: { bund
       }
       log.applied.push(changesets.length);
     },
+    async copy(from, to) {
+      copyFileSync(path(from), path(to));
+    },
     async download(url, file) {
       log.downloads.push(url);
       const res = await fetch(url, { method: "GET", headers: {} });

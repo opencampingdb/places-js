@@ -38,7 +38,7 @@ export interface ExpoSqliteDirectory extends ExpoDirectory {
 /** The parts of the expo-file-system module the SQLite host uses. */
 export interface ExpoSqliteFileSystem {
   File: (new (...parts: Array<string | ExpoSqliteDirectory>) => ExpoFile) & {
-    downloadFileAsync(url: string, destination: ExpoFile, options?: { idempotent?: boolean }): Promise<unknown>;
+    downloadFileAsync(url: string, destination: ExpoFile, options?: { idempotent?: boolean; signal?: AbortSignal }): Promise<unknown>;
   };
   Directory: new (...parts: Array<string | ExpoSqliteDirectory>) => ExpoSqliteDirectory;
   Paths: { readonly document: ExpoSqliteDirectory; readonly cache: ExpoSqliteDirectory };
@@ -148,10 +148,15 @@ export function createExpoSqliteHost(fs: ExpoSqliteFileSystem, sqlite: ExpoSqlit
         await db.closeAsync();
       }
     },
-    async download(url, name) {
+    async download(url, name, signal) {
       const target = file(name);
       if (target.exists) target.delete();
-      await fs.File.downloadFileAsync(url, target, { idempotent: true });
+      await fs.File.downloadFileAsync(url, target, signal ? { idempotent: true, signal } : { idempotent: true });
+    },
+    async copy(from, to) {
+      const target = file(to);
+      if (target.exists) target.delete();
+      await file(from).copy(target);
     },
     async check(name) {
       const f = file(name);

@@ -56,13 +56,16 @@ export interface SqliteHost extends ReleaseStorage {
   /**
    * Applies the changesets in order to a database file, in one transaction on
    * a connection of its own that is closed afterwards, with SQLite's defensive
-   * mode off, aborting on any conflict. All or nothing: when it throws, the
-   * file must hold what it held before. Connections opened with `open` see
-   * the change.
+   * mode off, aborting on a conflict where the library lets it (expo-sqlite
+   * replaces the row instead). All or nothing: when it throws, the file holds
+   * what it held before. The package applies them to a copy of the open file,
+   * never to the file it reads, and checks the copy's release afterwards.
    */
   applyChangesets(file: string, changesets: readonly Uint8Array[]): Promise<void>;
-  /** Downloads `url` to `file`, replacing it. Throws when the request fails or answers other than 2xx. */
-  download(url: string, file: string): Promise<void>;
+  /** Copies a file, replacing `to`. */
+  copy(from: string, to: string): Promise<void>;
+  /** Downloads `url` to `file`, replacing it. Throws when the request fails or answers other than 2xx, or when `signal` stops it. */
+  download(url: string, file: string, signal?: AbortSignal): Promise<void>;
   /** The size in bytes and the SHA-256, as lower case hex, of a file. */
   check(file: string): Promise<{ bytes: number; sha256: string }>;
   /** Writes the gunzipped contents of `from` to `to`, a piece at a time, so neither is held whole in memory. */
@@ -84,7 +87,6 @@ export interface Network {
 const POINTER_KEY = "database.json";
 /** The manifest whose changesets failed to apply: its whole database is taken without trying them again. */
 const APPLY_FAILED_KEY = "apply-failed.txt";
-const DOWNLOAD = "download-database.gz";
 const isDatabaseFile = (name: string) => /^ocdb-[A-Za-z0-9_-]+\.db$/.test(name);
 /** Files this backend makes and may tidy away: databases, their journals and temporary downloads. */
 const isOwnFile = (name: string) => /^(ocdb-[A-Za-z0-9_-]+\.db(-journal|-wal|-shm)?|download-.*|changeset-.*)$/.test(name);
@@ -254,11 +256,11 @@ const CELLS_QUERY = `WITH RECURSIVE rows(row) AS (
   SELECT CAST((? + 90) * 10 AS INTEGER)
   UNION ALL SELECT row + 1 FROM rows WHERE row < CAST((? + 90) * 10 AS INTEGER)
 )
-SELECT p.id, p.lat, p.lon, p.record FROM rows
-JOIN places_cells c ON c.cell BETWEEN row * 3600 + CAST((? + 180) * 10 AS INTEGER) AND row * 3600 + CAST((? + 180) * 10 AS INTEGER)
-JOIN places p ON p.id = c.place
+SELECT p.id, p.lat, p.lon FROM rows
+CROSS JOIN places_cells c ON c.cell BETWEEN row * 3600 + CAST((? + 180) * 10 AS INTEGER) AND row * 3600 + CAST((? + 180) * 10 AS INTEGER)
+CROSS JOIN places p ON p.id = c.place
 WHERE p.lat BETWEEN ? AND ? AND p.lon BETWEEN ? AND ?`;
-const LAT_LON_QUERY = `SELECT p.id, p.lat, p.lon, p.record FROM places p WHERE p.lat BETWEEN ? AND ? AND p.lon BETWEEN ? AND ?`;
+const LAT_LON_QUERY = `SELECT p.id, p.lat, p.lon FROM places p WHERE p.lat BETWEEN ? AND ? AND p.lon BETWEEN ? AND ?`;
 
 class Stop extends Error {
   constructor(
@@ -393,7 +395,7 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
   /** Downloads a file to `name` and checks its size and SHA-256 against the manifest. */
   async function fetchChecked(entry: ManifestFile, name: string, signal?: AbortSignal) {
     const url = await step("manifest", async () => net.fileUrl(entry));
-    await step("network", () => host.download(url, name));
+    await step("network", () => host.download(url, name, signal));
     stopIfAborted(signal);
     const found = await step("storage", () => host.check(name));
     if (found.bytes !== entry.bytes) throw new Stop("checksum", `${entry.file} is ${found.bytes} bytes, the manifest says ${entry.bytes}`);
@@ -403,6 +405,7 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
   /** Downloads, checks, unpacks and opens the whole database of a manifest. The caller makes it current. */
   async function downloadWhole(m: DatabaseManifest, database: ManifestFile, signal?: AbortSignal): Promise<Open> {
     const file = newDatabaseName();
+    const DOWNLOAD = `download-${file}.gz`;
     try {
       await fetchChecked(database, DOWNLOAD, signal);
       await step("gunzip", () => host.gunzip(DOWNLOAD, file));
@@ -424,9 +427,10 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
   /** Downloads and checks each changeset on a path, gunzipped. */
   async function fetchPath(path: readonly Changeset[], signal?: AbortSignal): Promise<Uint8Array[]> {
     const chain: Uint8Array[] = [];
+    const run = newDatabaseName().slice(5, -3);
     for (const [i, entry] of path.entries()) {
-      const packed = `changeset-${i}.gz`;
-      const unpacked = `changeset-${i}.bin`;
+      const packed = `changeset-${run}-${i}.gz`;
+      const unpacked = `changeset-${run}-${i}.bin`;
       try {
         await fetchChecked(entry, packed, signal);
         await step("gunzip", () => host.gunzip(packed, unpacked));
@@ -483,31 +487,34 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
       // Changesets, when the open database is of the manifest's layout and a short enough path leads to the manifest's release.
       const from = current;
       const path = from && from.release.layout_version === m.layout && (await readApplyFailed()) !== failedKey ? changesetPath(m.changesets, from.release.data_version, m.manifest.data_version) : null;
+      let next: Open | null = null;
       if (from && path && takesPath(path, database)) {
         const chain = await fetchPath(path, signal);
         stopIfAborted(signal);
+        // Applied to a copy, so the open file is never written while the app reads it, and
+        // stays the last good copy until the new one is checked and named.
+        const file = newDatabaseName();
         try {
-          await host.applyChangesets(from.file, chain);
-        } catch (error) {
-          // The host leaves the file as it was. An apply that fails once fails the same way
-          // again, so this manifest's whole database is taken now and on later runs.
-          applyError = message(error);
-          await writeApplyFailed(failedKey);
-        }
-        if (applyError === undefined) {
-          const release = releaseRow(from.conn);
-          from.release = release;
-          from.source = "download";
-          delete from.size;
-          delete from.all;
-          if (release.data_version === m.manifest.data_version) {
-            await writeApplyFailed(null);
-            return { status: "updated", dataVersion: release.data_version, stored: true };
+          await step("storage", () => host.copy(from.file, file));
+          try {
+            await host.applyChangesets(file, chain);
+          } catch (error) {
+            // An apply that fails once fails the same way again, so this manifest's whole
+            // database is taken now and on later runs.
+            applyError = message(error);
+            await writeApplyFailed(failedKey);
           }
-          // The chain led somewhere else: start again from the whole database.
+          if (applyError === undefined) {
+            const applied = await openFile(file, "download");
+            // A chain that led anywhere but the manifest's release starts again from the whole database.
+            if (applied && applied.release.data_version === m.manifest.data_version) next = applied;
+            else await applied?.conn.close().catch(() => {});
+          }
+        } finally {
+          if (!next) await removeQuietly(file);
         }
       }
-      const next = await downloadWhole(m, database, signal);
+      next ??= await downloadWhole(m, database, signal);
       const previous = current;
       current = next;
       let storageError: string | undefined;
@@ -522,7 +529,7 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
         if (storageError === undefined) await removeQuietly(previous.file);
       }
       await writeApplyFailed(null);
-      const why = [applyError === undefined ? null : `the changesets did not apply (${applyError}), so the whole database was downloaded`, storageError ?? null].filter((s) => s !== null);
+      const why = [applyError === undefined ? null : `the changesets did not apply (${applyError}), so the whole database was downloaded`, storageError ?? null].filter((text) => text !== null);
       const result: UpdateResult = { status: "updated", dataVersion: next.release.data_version, stored: storageError === undefined };
       if (why.length > 0) result.message = why.join("; ");
       return result;
@@ -605,7 +612,7 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
         filter += ` AND p."group" IN (${[...groups].map(() => "?").join(", ")})`;
         extra.push(...groups);
       }
-      const found: Array<{ record: unknown; id: string; distanceKm: number }> = [];
+      const found: Array<{ id: string; distanceKm: number }> = [];
       for (const [south, west, north, east] of boxes(lat, lon, radiusKm)) {
         const rows = o.cells
           ? o.conn.all(CELLS_QUERY + filter, [south, north, west, east, south, north, west, east, ...extra])
@@ -613,10 +620,10 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
         for (const row of rows) {
           if (typeof row.lat !== "number" || typeof row.lon !== "number" || typeof row.id !== "string") continue;
           const d = distanceKm(lat, lon, row.lat, row.lon);
-          if (d <= radiusKm) found.push({ record: row.record, id: row.id, distanceKm: d });
+          if (d <= radiusKm) found.push({ id: row.id, distanceKm: d });
         }
       }
-      // Sorted before any record is parsed, so only the places returned are.
+      // Sorted on ids and distances alone, so only the records of the places returned are read.
       found.sort((a, b) => a.distanceKm - b.distanceKm || (a.id < b.id ? -1 : 1));
       const seen = new Set<string>();
       const out: NearbyPlace[] = [];
@@ -625,7 +632,8 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
         // Two boxes never overlap, but a place on longitude 180 can be read from both.
         if (seen.has(hit.id)) continue;
         seen.add(hit.id);
-        out.push({ place: parse(hit.record), distanceKm: hit.distanceKm });
+        const row = o.conn.all("SELECT record FROM places WHERE id = ?", [hit.id])[0];
+        if (row) out.push({ place: parse(row.record), distanceKm: hit.distanceKm });
       }
       return out;
     },
