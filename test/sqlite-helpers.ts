@@ -51,7 +51,7 @@ function open(path: string): Database {
   return db;
 }
 
-// The tables of the data repository's pipeline/database.py that this package reads, at layout 3 and 4.
+// The tables of the data repository's pipeline/database.py that this package reads, at layout 3.
 const SCHEMA = `
 CREATE TABLE release (
     id INTEGER PRIMARY KEY CHECK (id = 1), data_version TEXT NOT NULL, release TEXT NOT NULL, generated TEXT NOT NULL,
@@ -68,17 +68,7 @@ CREATE INDEX places_kind ON places (kind);
 CREATE INDEX places_group ON places ("group");
 CREATE INDEX places_lat_lon ON places (lat, lon);
 `;
-const LAYOUT_4 = `
-CREATE TABLE places_cells (cell INTEGER NOT NULL, place TEXT NOT NULL, PRIMARY KEY (cell, place)) WITHOUT ROWID;
-CREATE VIRTUAL TABLE places_search USING fts5(id UNINDEXED, name, label, town, description, tokenize = 'unicode61 remove_diacritics 2');
-INSERT INTO places_cells SELECT CAST((lat + 90) * 10 AS INTEGER) * 3600 + CAST((lon + 180) * 10 AS INTEGER), id FROM places ORDER BY 1, 2;
-INSERT INTO places_search (rowid, id, name, label, town, description)
-  SELECT rowid, id, name, json_extract(record, '$.label.text'), json_extract(record, '$.facts.locality.name'), json_extract(record, '$.description') FROM places ORDER BY id;
-`;
-const TABLES: Record<number, string[]> = {
-  3: ["release", "places", "merged"],
-  4: ["release", "places", "merged", "places_cells", "places_search_data", "places_search_idx", "places_search_content", "places_search_docsize", "places_search_config"],
-};
+const TABLES = ["release", "places", "merged"];
 
 /** Writes a release as an SQLite database the way the data repository builds one. */
 export function buildDatabase(path: string, manifest: Record<string, any>, places: Record<string, unknown>[], merged: Record<string, unknown>[], layout: number) {
@@ -104,7 +94,6 @@ export function buildDatabase(path: string, manifest: Record<string, any>, place
     const insertMerged = db.prepare("INSERT INTO merged VALUES (?, ?)");
     for (const m of merged) insertMerged.run(m.id, m.merged_into);
     db.exec(INDEXES);
-    if (layout >= 4) db.exec(LAYOUT_4);
     db.exec(`PRAGMA user_version = ${layout}`);
   } finally {
     db.close();
@@ -112,14 +101,14 @@ export function buildDatabase(path: string, manifest: Record<string, any>, place
 }
 
 /** The changeset that turns the database at `oldPath` into the one at `newPath`, recorded by a session. */
-export function makeChangeset(oldPath: string, newPath: string, layout: number): Uint8Array {
+export function makeChangeset(oldPath: string, newPath: string): Uint8Array {
   const work = join(temporaryFolder(), "changeset.sqlite");
   copyFileSync(oldPath, work);
   const db = open(work);
   try {
     db.exec(`ATTACH DATABASE '${newPath.replace(/'/g, "''")}' AS n`);
     const session = db.createSession({ db: "main" });
-    for (const table of TABLES[layout]!) {
+    for (const table of TABLES) {
       const columns = db.prepare(`SELECT name FROM pragma_table_info('${table}')`).all().map((row) => `"${row.name as string}"`);
       const same = columns.map((c) => `x.${c} IS main."${table}".${c}`).join(" AND ");
       db.exec(`DELETE FROM main."${table}" WHERE NOT EXISTS (SELECT 1 FROM n."${table}" x WHERE ${same})`);
@@ -186,7 +175,7 @@ export function makeSqliteRelease(edits: SqliteReleaseEdits = {}): SqliteRelease
     [edits.daily ?? [], true],
   ] as const) {
     for (const previous of list) {
-      const raw = makeChangeset(previous.databasePath, databasePath, layout);
+      const raw = makeChangeset(previous.databasePath, databasePath);
       const gz = new Uint8Array(gzipSync(raw));
       const file = day ? `changeset-day-${previous.dataVersion}.bin.gz` : `changeset-${previous.dataVersion}.bin.gz`;
       const url = `https://example.org/releases/${tag}/${file}`;
