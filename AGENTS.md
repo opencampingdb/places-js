@@ -14,6 +14,8 @@ npm run build     # writes dist
 node scripts/check-dist.mjs
 ```
 
+The example app in `examples/expo` installs the built package (run `npm run build` first), then `npm ci`, `npx tsc --noEmit` and `npx expo export --platform android --platform ios` in that folder. CI runs the same; the app itself is checked by hand on a simulator or emulator.
+
 Tests go through the public API against the fixture release in `test/fixtures/release`, served by a fake fetch (`test/helpers.ts`). Test what a Connecting app sees, not private helpers. They use `node:test`, so they run on every Node version the package supports (20 and later).
 
 ## Rules for the code
