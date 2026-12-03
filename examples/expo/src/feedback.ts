@@ -1,5 +1,6 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import Constants from "expo-constants";
+import { randomUUID } from "expo-crypto";
 import { createFeedbackClient } from "@opencampingdb/feedback";
 
 type FeedbackClient = ReturnType<typeof createFeedbackClient>;
@@ -30,6 +31,8 @@ export function feedbackClient(): FeedbackClient | null {
           appKey: found.appKey,
           appVersion: Constants.expoConfig?.version ?? "1.0.0",
           storage: AsyncStorage,
+          // Hermes has no crypto.randomUUID, so use a native one for the device id and send keys.
+          randomUUID,
         })
       : null;
   }

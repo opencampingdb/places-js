@@ -44,11 +44,12 @@ export interface OpenOptions {
   /**
    * Called with the result each time a check for a newer release finishes,
    * the one `openPlaces` starts on its own included. Use it to show the new
-   * release when `status` is `updated`. An error it throws is ignored. The
+   * release when `status` is `updated`. An error it throws, or a promise it
+   * returns that rejects, is ignored. It may call `update()` to check again. The
    * download `openPlaces` waits for when there is no copy is not passed here:
    * it is in `lastUpdate`.
    */
-  onUpdate?: ((result: UpdateResult) => void) | undefined;
+  onUpdate?: ((result: UpdateResult) => void | Promise<void>) | undefined;
   /** Defaults to `DEFAULT_MANIFEST_URL`. */
   manifestUrl?: string | undefined;
   /** Defaults to `globalThis.fetch`. */
@@ -156,7 +157,9 @@ export interface Places {
    * Fetch the manifest and, only when its `data_version` differs from the
    * open one, download, check, store and open the new release. Never throws.
    * A call made while another runs gets the running one's result, so the
-   * first call's `signal` also stops it for the others.
+   * first call's `signal` also stops it for the others. The check
+   * `openPlaces` starts has no signal: a call made while it runs cannot stop
+   * it.
    */
   update(options?: { signal?: AbortSignal | undefined }): Promise<UpdateResult>;
 }
@@ -334,10 +337,19 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
       return { status: "failed", ...failed("network", error) };
     }
     try {
-      await storage.write(CHECKED_KEY, encodeText(JSON.stringify({ checked_at: Date.now() })));
-    } catch {
-      // Without it the next open checks again, which is harmless.
+      return await afterManifest(manifestBytes, current, signal);
+    } finally {
+      // Written once the check has finished, so an app stopped half way
+      // through a download checks again on its next open.
+      try {
+        await storage.write(CHECKED_KEY, encodeText(JSON.stringify({ checked_at: Date.now() })));
+      } catch {
+        // Without it the next open checks again, which is harmless.
+      }
     }
+  }
+
+  async function afterManifest(manifestBytes: Uint8Array, current: string | null, signal?: AbortSignal): ReturnType<typeof fetchLatest> {
     let manifest: Manifest;
     try {
       manifest = parseManifest(decodeText(manifestBytes));
@@ -425,13 +437,7 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
     else if (result.status === "up_to_date") lastUpdate = { status: "up_to_date", dataVersion };
     else if (result.status === "format_unsupported") lastUpdate = { status: "format_unsupported", dataVersion, message: result.message };
     else lastUpdate = { status: "failed", dataVersion, reason: result.reason, message: result.message };
-    const answer = lastUpdate;
-    try {
-      options.onUpdate?.(answer);
-    } catch {
-      // The app's own handler failing must not change what update() answers.
-    }
-    return answer;
+    return lastUpdate;
   }
 
   const places: Places = {
@@ -492,9 +498,20 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
     },
     update(updateOptions = {}) {
       if (!running) {
-        running = runUpdate(updateOptions.signal).finally(() => {
-          running = null;
-        });
+        running = runUpdate(updateOptions.signal)
+          .finally(() => {
+            running = null;
+          })
+          .then((result) => {
+            // After `running` is cleared, so a handler that calls update() starts a new check.
+            try {
+              const handled = options.onUpdate?.(result);
+              if (handled && typeof handled.then === "function") handled.then(undefined, () => {});
+            } catch {
+              // The app's own handler failing must not change what update() answers.
+            }
+            return result;
+          });
       }
       return running;
     },

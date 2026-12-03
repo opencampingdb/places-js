@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { ActivityIndicator, AppState, StyleSheet, Text, View } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
-import type { NearbyPlace, Places } from "@opencampingdb/places";
+import type { NearbyPlace, Places, UpdateResult } from "@opencampingdb/places";
 import { Attribution } from "./src/Attribution";
 import { openExamplePlaces } from "./src/data";
 import { feedbackClient } from "./src/feedback";
@@ -39,8 +39,8 @@ export default function App() {
     let opened: { places: Places; ms: number } | null = null;
     const started = Date.now();
     // When a newer release arrives in the background, list again from it.
-    const onUpdate = () => {
-      if (opened && point) show(opened.places, point, opened.ms);
+    const onUpdate = (result: UpdateResult) => {
+      if (result.status === "updated" && opened && point) show(opened.places, point, opened.ms);
     };
     let openedMs = 0;
     const opening = openExamplePlaces(onUpdate).then((places) => {

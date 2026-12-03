@@ -93,7 +93,10 @@ describe("checking for an update", () => {
     const slowFetch: FetchLike = (url, init) => new Promise((resolve) => (answer = () => resolve(server.fetch(url, init))));
     const heard: UpdateResult[] = [];
     await storage.remove("last-check.json");
-    const places = await openPlaces({ fetch: slowFetch, manifestUrl: MANIFEST_URL, storage, onUpdate: (result) => heard.push(result) });
+    const places = await openPlaces({ fetch: slowFetch, manifestUrl: MANIFEST_URL, storage, onUpdate: (result) => {
+        heard.push(result);
+      },
+    });
     assert.equal(places.dataVersion, dataVersion(1));
     assert.equal(places.info.source, "storage");
     assert.equal(places.lastUpdate, null);
@@ -131,6 +134,40 @@ describe("checking for an update", () => {
     server.setOffline(true);
     assert.equal((await places.update()).reason, "network");
     assert.deepEqual(heard, ["up_to_date", "failed"]);
+  });
+
+  it("lets onUpdate start a new check, and ignores a handler whose promise rejects", async () => {
+    const storage = memoryStorage();
+    const { server } = await openRelease1(storage);
+    server.setOffline(true);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const retry: { check: Promise<UpdateResult> | null } = { check: null };
+      const places = await openPlaces({
+        fetch: server.fetch,
+        manifestUrl: MANIFEST_URL,
+        storage,
+        update: false,
+        onUpdate: async (result) => {
+          if (result.status === "failed" && !retry.check) {
+            server.setOffline(false);
+            server.publish(release2());
+            retry.check = places.update();
+          }
+          throw new Error("the app's async handler failed");
+        },
+      });
+      assert.equal((await places.update()).status, "failed");
+      assert.ok(retry.check, "onUpdate started a new check");
+      assert.equal((await retry.check).status, "updated");
+      assert.equal(places.dataVersion, dataVersion(2));
+      await new Promise((r) => setImmediate(r));
+      assert.deepEqual(unhandled, []);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 
   it("keeps the open release when the network fails", async () => {
