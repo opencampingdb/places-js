@@ -1,4 +1,4 @@
-import { sha256Hex } from "./sha256.js";
+import { sha256Hex, type Sha256 } from "./sha256.js";
 import type { Place } from "./generated.js";
 
 /** The newest `format_version` this package reads. Releases of this format or lower are read, whatever their `format_minor`. */
@@ -98,11 +98,16 @@ export function parseManifest(value: unknown): Manifest {
 }
 
 /** Throws unless `bytes` has the manifest's length and SHA-256. */
-export async function verify(bytes: Uint8Array, entry: ManifestFile): Promise<void> {
+export async function verify(bytes: Uint8Array, entry: ManifestFile, digest?: Sha256): Promise<void> {
   if (bytes.length !== entry.bytes) {
     throw new ReleaseError("checksum", `${entry.file} is ${bytes.length} bytes, the manifest says ${entry.bytes}`);
   }
-  const sum = await sha256Hex(bytes);
+  let sum: string;
+  try {
+    sum = await sha256Hex(bytes, digest);
+  } catch (error) {
+    throw new ReleaseError("checksum", `${entry.file} could not be checked: ${error instanceof Error ? error.message : String(error)}`);
+  }
   if (sum !== entry.sha256) throw new ReleaseError("checksum", `${entry.file} has SHA-256 ${sum}, the manifest says ${entry.sha256}`);
 }
 
@@ -220,12 +225,19 @@ export interface LoadedRelease {
   redirects: Map<string, string>;
 }
 
+/** How a release's files are undone and checked. */
+export interface Readers {
+  gunzip: Gunzip;
+  sha256?: Sha256 | undefined;
+}
+
 /** Checks (unless `checked` says that is done), decompresses and reads a release's files. */
-export async function readRelease(manifest: Manifest, placesGz: Uint8Array, mergedGz: Uint8Array | null, gunzip: Gunzip, checked = false): Promise<LoadedRelease> {
+export async function readRelease(manifest: Manifest, placesGz: Uint8Array, mergedGz: Uint8Array | null, readers: Readers, checked = false): Promise<LoadedRelease> {
+  const { gunzip } = readers;
   if (manifest.merged && !mergedGz) throw new ReleaseError("checksum", `${manifest.merged.file} is missing`);
   if (!checked) {
-    await verify(placesGz, manifest.places);
-    if (manifest.merged && mergedGz) await verify(mergedGz, manifest.merged);
+    await verify(placesGz, manifest.places, readers.sha256);
+    if (manifest.merged && mergedGz) await verify(mergedGz, manifest.merged, readers.sha256);
   }
   const records = parseNdjson(await gunzipWith(gunzip, placesGz, manifest.places.file), manifest.places.file);
   const places: Place[] = [];

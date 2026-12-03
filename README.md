@@ -33,6 +33,7 @@ Releases are published on GitHub only, at `https://github.com/opencampingdb/data
 - Pass a `storage`, so the release is kept between runs and an update failure never empties the app.
 - Ship a copy of a release inside your app and pass it as `bundled`, so the first launch works with no network.
 - Check for updates at most once an hour; once a day is plenty. `openPlaces` keeps to the hour by itself, and `update()` checks whenever you call it.
+- With a stored or bundled copy, `openPlaces` opens it at once and checks for a newer release afterwards, so a slow or missing network never holds up the app. It waits for the network only when there is no copy at all.
 
 ## Attribution
 
@@ -48,15 +49,17 @@ Every screen that shows Open Camping DB data, including a map, a list or a place
 
 ### `openPlaces(options?): Promise<Places>`
 
-Opens the newest release it can: the copy in `storage` or the `bundled` copy, whichever is newer, and then the latest release from GitHub when its `data_version` is different. With no copy at all it downloads the latest release, and throws `OpenError` (with a `reason`) if it cannot.
+Opens the newest copy it has, the one in `storage` or the `bundled` one, whichever is newer, and answers at once. It then checks GitHub for a release with a different `data_version` without making you wait, swaps the new release in when it has been checked and stored, and calls `onUpdate`. With no copy at all it downloads the latest release and waits for it, and throws `OpenError` (with a `reason`) if it cannot.
 
 | Option | Default | |
 | --- | --- | --- |
 | `storage` | `memoryStorage()` | Where the release is kept between runs. See [Storage](#storage). |
 | `bundled` | none | A release shipped with the app: `{ manifest, places, merged }`, the bytes of `manifest.json`, `places.ndjson.gz` and `merged.ndjson.gz`, or a function that loads them. |
-| `update` | `true` | Whether opening also checks for a newer release when there is already a copy. It checks at most once an hour (`CHECK_INTERVAL_MS`) and waits for the check. With `false`, nothing is fetched unless there is no copy at all: open at once, then call `update()` yourself. |
+| `update` | `true` | Whether opening also checks for a newer release when there is already a copy. The check runs after `openPlaces` answers, at most once an hour (`CHECK_INTERVAL_MS`). With `false`, nothing is fetched unless there is no copy at all, and you call `update()` when you choose. |
+| `onUpdate` | none | Called with the `UpdateResult` each time a check finishes, the one opening starts included. When `status` is `updated`, the same `Places` now answers from the new release: show it again. |
 | `fetch` | `globalThis.fetch` | Must follow redirects. |
 | `gunzip` | `DecompressionStream` | Pass one where the runtime has none, as in React Native. |
+| `sha256` | `crypto.subtle`, else plain JavaScript | A SHA-256 digest that takes the bytes and gives the 32 digest bytes. Pass a native one in React Native: see below. |
 | `manifestUrl` | the latest release's manifest | |
 | `rewriteUrl` | none | Changes each data file's url before it is fetched, for example to go through your own server. |
 
@@ -67,7 +70,7 @@ Every file is checked against the manifest's `bytes` and `sha256` before it is u
 | | |
 | --- | --- |
 | `update({ signal }?)` | Fetches the manifest and, only when its `data_version` differs from the open one, downloads, checks, stores and opens the new release. Never throws. Answers `{ status, dataVersion, reason?, stored?, message? }`, where `status` is `up_to_date`, `updated`, `format_unsupported` or `failed`, and `reason` is `network`, `manifest`, `checksum`, `gunzip` or `parse`. In every case but `updated` the open release stays as it was. `stored: false` means the new release is open but could not be stored, for example on a full disk. Calls made while one runs share it, including its `signal`. |
-| `lastUpdate` | The result of the last `update()`, including the one `openPlaces` ran. |
+| `lastUpdate` | The result of the last finished check, including the download `openPlaces` waited for and the check it started, or `null` before one finishes. |
 | `get(id)` | The place with this id. A merged id leads to the place it was merged into. `undefined` when the id was removed. |
 | `resolveId(id)` | The id a stored id points at now (itself, or the place it was merged into), or `undefined`. Use it to move a saved favourite or note. |
 | `near(lat, lon, { radiusKm, kinds, groups, limit }?)` | Places within `radiusKm` (default 25) of a point, nearest first, as `{ place, distanceKm }`, at most `limit` (default 50). |
@@ -108,7 +111,22 @@ import { expoFileStorage } from "@opencampingdb/places/expo";
 const places = await openPlaces({ storage: expoFileStorage(), gunzip: gunzipSync });
 ```
 
-Where `crypto.subtle` is missing, as in React Native, the SHA-256 check runs in plain JavaScript.
+React Native has no `crypto.subtle` either, and checking a full release in plain JavaScript takes seconds under Hermes. Pass a native digest as `sha256`, for example expo-crypto's (`npx expo install expo-crypto`):
+
+```ts
+import { CryptoDigestAlgorithm, digest } from "expo-crypto";
+
+const places = await openPlaces({
+  storage: expoFileStorage(),
+  gunzip: gunzipSync,
+  sha256: (bytes) => digest(CryptoDigestAlgorithm.SHA256, bytes),
+  onUpdate: (result) => {
+    if (result.status === "updated") showPlacesAgain();
+  },
+});
+```
+
+[`examples/expo`](examples/expo) is a small working app: places near you, a place page with the attribution, offline use, and one report through the feedback SDK.
 
 ### In a browser
 

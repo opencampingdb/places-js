@@ -1,7 +1,8 @@
 import type { Group, Kind, Place } from "./generated.js";
 import { ATTRIBUTION, displayName as displayNameOf, type DisplayName } from "./display.js";
 import { Grid, distanceKm } from "./grid.js";
-import { ReleaseError, builtInGunzip, decodeText, encodeText, parseManifest, readRelease, verify, type Gunzip, type LoadedRelease, type Manifest, type ManifestFile, type ReleaseProblem } from "./release.js";
+import { ReleaseError, builtInGunzip, decodeText, encodeText, parseManifest, readRelease, verify, type Gunzip, type LoadedRelease, type Manifest, type ManifestFile, type Readers, type ReleaseProblem } from "./release.js";
+import type { Sha256 } from "./sha256.js";
 import { memoryStorage, type ReleaseStorage } from "./storage.js";
 
 /** Where the data repository publishes the newest release's manifest. */
@@ -33,18 +34,34 @@ export interface OpenOptions {
   bundled?: BundledRelease | (() => Promise<BundledRelease>) | undefined;
   /**
    * Whether `openPlaces` checks for a newer release when it already has a
-   * copy. Defaults to true, and then it checks at most once an hour
-   * (`CHECK_INTERVAL_MS`) and waits for the check. With false, it makes no
-   * request unless it has no copy at all, and the app calls `update()` when
-   * it chooses, for a start that never waits on the network.
+   * copy. Defaults to true: it opens the copy at once and checks afterwards,
+   * at most once an hour (`CHECK_INTERVAL_MS`), without making the caller
+   * wait. A newer release is swapped in when the check finishes, and
+   * `onUpdate` hears of it. With false, it makes no request unless it has no
+   * copy at all, and the app calls `update()` when it chooses.
    */
   update?: boolean | undefined;
+  /**
+   * Called with the result each time a check for a newer release finishes,
+   * the one `openPlaces` starts on its own included. Use it to show the new
+   * release when `status` is `updated`. An error it throws is ignored. The
+   * download `openPlaces` waits for when there is no copy is not passed here:
+   * it is in `lastUpdate`.
+   */
+  onUpdate?: ((result: UpdateResult) => void) | undefined;
   /** Defaults to `DEFAULT_MANIFEST_URL`. */
   manifestUrl?: string | undefined;
   /** Defaults to `globalThis.fetch`. */
   fetch?: FetchLike | undefined;
   /** Defaults to `DecompressionStream`. Pass one where that is missing, as in React Native. */
   gunzip?: Gunzip | undefined;
+  /**
+   * A SHA-256 digest to check files with, giving the 32 digest bytes. Defaults
+   * to `crypto.subtle` where the runtime has it, else plain JavaScript, which
+   * takes seconds on a full release in React Native. Pass a native one there,
+   * such as expo-crypto's `(bytes) => digest(CryptoDigestAlgorithm.SHA256, bytes)`.
+   */
+  sha256?: Sha256 | undefined;
   /**
    * Changes a data file's url before it is fetched, for example to fetch
    * through your own server from a web page (GitHub's download links send no
@@ -133,7 +150,7 @@ export interface Places {
   near(lat: number, lon: number, options?: NearOptions): NearbyPlace[];
   /** The place's name, else its Label, else its kind's label. */
   displayName(place: Place): DisplayName;
-  /** The result of the last `update()`, including the one `openPlaces` ran, or null before any. */
+  /** The result of the last finished check, including the download `openPlaces` waited for and the check it started, or null before one finishes. */
   readonly lastUpdate: UpdateResult | null;
   /**
    * Fetch the manifest and, only when its `data_version` differs from the
@@ -188,10 +205,11 @@ const generatedTime = (manifest: Manifest) => {
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /**
- * Open the newest Open Camping DB release a Connecting app can read: the copy
- * in storage or the bundled copy, whichever is newer, and then the latest
- * release from GitHub when it is newer still. With no copy at all, the latest
- * release is downloaded, and `OpenError` is thrown if that fails.
+ * Open the newest Open Camping DB release a Connecting app can read. With a
+ * copy in storage or bundled with the app, it opens the newer of the two at
+ * once and then checks GitHub for a newer release without waiting for it
+ * (see `update` and `onUpdate`). With no copy at all, it downloads the latest
+ * release and waits for it, and throws `OpenError` if that fails.
  */
 export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
   const storage = options.storage ?? memoryStorage();
@@ -199,6 +217,7 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
   const fetchFn: FetchLike | undefined = options.fetch ?? (typeof globalThis.fetch === "function" ? (globalThis.fetch.bind(globalThis) as unknown as FetchLike) : undefined);
   const gunzip = options.gunzip ?? builtInGunzip();
   if (!gunzip) throw new TypeError("openPlaces: this runtime has no DecompressionStream, so pass a gunzip option");
+  const readers: Readers = { gunzip, sha256: options.sha256 };
   const rewrite = options.rewriteUrl ?? ((url: string) => url);
 
   async function get(url: string, signal?: AbortSignal): Promise<Uint8Array> {
@@ -243,7 +262,7 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
       if (!placesGz) return null;
       const key = mergedKey(manifest);
       const mergedGz = key ? await storage.read(key) : null;
-      return await readRelease(manifest, placesGz, mergedGz, gunzip!);
+      return await readRelease(manifest, placesGz, mergedGz, readers);
     } catch {
       return null;
     }
@@ -252,13 +271,13 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
   /** Downloads, checks and reads a release, without storing it. */
   async function download(manifest: Manifest, signal?: AbortSignal) {
     const placesGz = await get(fileUrl(manifest.places), signal);
-    await verify(placesGz, manifest.places);
+    await verify(placesGz, manifest.places, readers.sha256);
     let mergedGz: Uint8Array | null = null;
     if (manifest.merged) {
       mergedGz = await get(fileUrl(manifest.merged), signal);
-      await verify(mergedGz, manifest.merged);
+      await verify(mergedGz, manifest.merged, readers.sha256);
     }
-    const release = await readRelease(manifest, placesGz, mergedGz, gunzip!, true);
+    const release = await readRelease(manifest, placesGz, mergedGz, readers, true);
     return { release, placesGz, mergedGz };
   }
 
@@ -361,7 +380,7 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
         source: "bundled",
         read: async () => {
           try {
-            return await readRelease(bundleManifest, bundle.places, bundle.merged ?? null, gunzip!);
+            return await readRelease(bundleManifest, bundle.places, bundle.merged ?? null, readers);
           } catch (error) {
             bundleError = error;
             return null;
@@ -406,7 +425,13 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
     else if (result.status === "up_to_date") lastUpdate = { status: "up_to_date", dataVersion };
     else if (result.status === "format_unsupported") lastUpdate = { status: "format_unsupported", dataVersion, message: result.message };
     else lastUpdate = { status: "failed", dataVersion, reason: result.reason, message: result.message };
-    return lastUpdate;
+    const answer = lastUpdate;
+    try {
+      options.onUpdate?.(answer);
+    } catch {
+      // The app's own handler failing must not change what update() answers.
+    }
+    return answer;
   }
 
   const places: Places = {
@@ -475,6 +500,13 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
     },
   };
 
-  if (open.source !== "download" && options.update !== false && Date.now() - (await lastChecked()) >= CHECK_INTERVAL_MS) await places.update();
+  // With a copy open, the check runs after openPlaces returns, so a slow or
+  // missing network never holds up the app. Only with no copy at all does
+  // opening wait for the download, above.
+  if (open.source !== "download" && options.update !== false && Date.now() - (await lastChecked()) >= CHECK_INTERVAL_MS) {
+    places.update().catch(() => {
+      // update() answers failures; this only keeps a surprise off the console.
+    });
+  }
   return places;
 }

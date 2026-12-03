@@ -6,5 +6,6 @@ export { memoryStorage } from "./storage.js";
 export type { ReleaseStorage } from "./storage.js";
 export { SUPPORTED_FORMAT_VERSION } from "./release.js";
 export type { Gunzip } from "./release.js";
+export type { Sha256 } from "./sha256.js";
 export { KINDS } from "./generated.js";
 export type { Facts, FactSource, Group, Kind, Place } from "./generated.js";
