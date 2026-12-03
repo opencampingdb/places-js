@@ -1,6 +1,6 @@
 {
   "name": "@opencampingdb/places",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Read Open Camping DB releases in Node, browsers and React Native.",
   "license": "Apache-2.0",
   "type": "module",
@@ -44,7 +44,12 @@
   "keywords": [
     "opencampingdb",
     "camping",
+    "campsites",
+    "caravan-parks",
+    "australia",
+    "open-data",
     "openstreetmap",
+    "odbl",
     "react-native",
     "expo"
   ],

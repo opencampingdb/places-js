@@ -31,7 +31,7 @@ import {
 import type { ReleaseStorage } from "./storage.js";
 
 /** The database layouts (`layout_version`) this package reads. A release of any other layout is refused. */
-export const SUPPORTED_LAYOUT_VERSIONS: readonly number[] = [3, 4];
+export const SUPPORTED_LAYOUT_VERSIONS: readonly number[] = [3];
 
 /** The most changesets one update applies. A longer path downloads the whole database instead. */
 export const MAX_CHANGESET_CHAIN = 50;
@@ -257,8 +257,6 @@ interface Open {
   file: string;
   release: ReleaseRow;
   source: ReleaseInfo["source"];
-  /** Whether the layout 4 grid cell index is there. */
-  cells: boolean;
   size?: number;
   all?: readonly Place[];
 }
@@ -282,15 +280,6 @@ export function boxes(lat: number, lon: number, radiusKm: number): Array<[south:
   return [[south, west, north, east]];
 }
 
-// The cells as the data repository's docs give them: 0.1 degree rows from 90 S, 3600 cells a row.
-const CELLS_QUERY = `WITH RECURSIVE rows(row) AS (
-  SELECT CAST((? + 90) * 10 AS INTEGER)
-  UNION ALL SELECT row + 1 FROM rows WHERE row < CAST((? + 90) * 10 AS INTEGER)
-)
-SELECT p.id, p.lat, p.lon FROM rows
-CROSS JOIN places_cells c ON c.cell BETWEEN row * 3600 + CAST((? + 180) * 10 AS INTEGER) AND row * 3600 + CAST((? + 180) * 10 AS INTEGER)
-CROSS JOIN places p ON p.id = c.place
-WHERE p.lat BETWEEN ? AND ? AND p.lon BETWEEN ? AND ?`;
 const LAT_LON_QUERY = `SELECT p.id, p.lat, p.lon FROM places p WHERE p.lat BETWEEN ? AND ? AND p.lon BETWEEN ? AND ?`;
 
 class Stop extends Error {
@@ -331,8 +320,7 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
     const conn = await host.open(file);
     try {
       const release = releaseRow(conn);
-      const cells = conn.all("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'places_cells'").length > 0;
-      return { conn, file, release, source, cells };
+      return { conn, file, release, source };
     } catch (error) {
       await conn.close().catch(() => {});
       throw error;
@@ -748,9 +736,7 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
       }
       const found: Array<{ id: string; distanceKm: number }> = [];
       for (const [south, west, north, east] of boxes(lat, lon, radiusKm)) {
-        const rows = o.cells
-          ? o.conn.all(CELLS_QUERY + filter, [south, north, west, east, south, north, west, east, ...extra])
-          : o.conn.all(LAT_LON_QUERY + filter, [south, north, west, east, ...extra]);
+        const rows = o.conn.all(LAT_LON_QUERY + filter, [south, north, west, east, ...extra]);
         for (const row of rows) {
           if (typeof row.lat !== "number" || typeof row.lon !== "number" || typeof row.id !== "string") continue;
           const d = distanceKm(lat, lon, row.lat, row.lon);

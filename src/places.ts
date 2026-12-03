@@ -133,10 +133,11 @@ export interface UpdateResult {
 }
 
 /**
- * Why an update failed. `network`: a request failed or answered other than
- * 2xx. `manifest`: the manifest could not be read. `checksum`: a file's size or
- * SHA-256 is not the manifest's. `gunzip`, `parse`: a checked file did not
- * decompress or read. `storage`: the new release could not be stored.
+ * Why an update failed. `network`: a request failed, or the server answered
+ * other than 2xx, such as 404. For a request made with `fetch`, `message`
+ * names the HTTP status (`<url>: HTTP 404`). `manifest`: the manifest could
+ * not be read. `checksum`: a file's size or SHA-256 is not the manifest's.
+ * `gunzip`, `parse`: a checked file did not decompress or read. `storage`: the new release could not be stored.
  */
 export type UpdateFailure = "network" | "manifest" | "checksum" | "gunzip" | "parse" | "storage";
 
