@@ -61,7 +61,7 @@ export default function App() {
     body = (
       <View style={styles.centre}>
         <ActivityIndicator />
-        <Text style={styles.note}>Opening Open Camping DB. The first launch downloads the latest release.</Text>
+        <Text style={styles.note}>Opening Open Camping DB.</Text>
       </View>
     );
   } else if (state.status === "failed") {
@@ -79,7 +79,7 @@ export default function App() {
       <View style={styles.screen}>
         <Text style={styles.release}>
           Release {state.places.info.release ?? state.places.dataVersion} from {state.places.info.source}, {state.places.size.toLocaleString()} places, opened in{" "}
-          {(state.openedMs / 1000).toFixed(1)} s
+          {state.openedMs} ms
         </Text>
         <PlaceList places={state.places} point={state.point} nearby={state.nearby} radiusKm={RADIUS_KM} limit={LIMIT} onOpen={setSelected} />
         <Attribution text={state.places.attribution} />

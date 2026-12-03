@@ -4,13 +4,25 @@ Read [Open Camping DB](https://github.com/opencampingdb/data) releases in Node, 
 
 TypeScript types are included. The package has no runtime dependencies.
 
+## Which backend to use
+
+A release comes two ways, and the package reads either through the same `openPlaces` and `Places` calls:
+
+| Platform | Backend | Why |
+| --- | --- | --- |
+| iOS and Android (Expo) | SQLite: `sqlite: expoSqliteDatabase(...)` from `@opencampingdb/places/expo-sqlite` | Opens the release's database (`ocdb.sqlite.gz`) at once, with no unpacking or parsing, and answers each call with SQL. Updates apply the release's changesets, usually a few kilobytes. See [SQLite on iOS and Android](#sqlite-on-ios-and-android). |
+| Node | NDJSON, with `nodeFileStorage` | Reads `places.ndjson.gz` into memory: quick in Node, and nothing to install. |
+| Browsers | NDJSON, with your own storage | The same, through your own server (see [In a browser](#in-a-browser)). |
+
+The NDJSON backend also works in React Native, but there it unpacks and parses the whole release in JavaScript on every launch, which takes many seconds under Hermes. Use the SQLite backend on phones.
+
 ## Install
 
 ```sh
 npm install @opencampingdb/places
 ```
 
-Node 20 or later, a current browser, or React Native (see [React Native and Expo](#react-native-and-expo)).
+Node 20 or later, a current browser, or React Native (see [Which backend to use](#which-backend-to-use)).
 
 ## Quickstart
 
@@ -62,6 +74,7 @@ Opens the newest copy it has, the one in `storage` or the `bundled` one, whichev
 | `sha256` | `crypto.subtle`, else plain JavaScript | A SHA-256 digest that takes the bytes and gives the 32 digest bytes. Pass a native one in React Native: see below. |
 | `manifestUrl` | the latest release's manifest | |
 | `rewriteUrl` | none | Changes each data file's url before it is fetched, for example to go through your own server. |
+| `sqlite` | none | Read the release's SQLite database through this host instead of its NDJSON files: see [SQLite on iOS and Android](#sqlite-on-ios-and-android). `storage`, `bundled`, `gunzip` and `sha256` are not used with it. |
 
 Every file is checked against the manifest's `bytes` and `sha256` before it is used, from a download, from storage and from the bundled copy. A release whose `format_version` is newer than the package reads (`SUPPORTED_FORMAT_VERSION`, 13) is refused and the last good copy stays open. Fields, facts, kinds and manifest entries the package does not know are kept as they came and otherwise ignored.
 
@@ -93,9 +106,9 @@ A storage keeps a few files by name: `read(key)`, `write(key, bytes)` and `remov
 
 Write your own for any other place, such as IndexedDB in a browser. Open one `Places` per storage at a time.
 
-### React Native and Expo
+### React Native and Expo, NDJSON
 
-Install expo-file-system (Expo SDK 58 or later) for the Expo storage. It is an optional peer dependency and only `@opencampingdb/places/expo` loads it.
+On phones, prefer [SQLite](#sqlite-on-ios-and-android). To read the NDJSON files instead, install expo-file-system (Expo SDK 58 or later) for the Expo storage. It is an optional peer dependency and only `@opencampingdb/places/expo` loads it.
 
 ```sh
 npx expo install expo-file-system
@@ -126,7 +139,43 @@ const places = await openPlaces({
 });
 ```
 
-[`examples/expo`](examples/expo) is a small working app: places near you, a place page with the attribution, offline use, and one report through the feedback SDK.
+[`examples/expo`](examples/expo) is a small working app on the SQLite backend: places near you, a place page with the attribution, offline use, and one report through the feedback SDK.
+
+### SQLite on iOS and Android
+
+Install the Expo modules (Expo SDK 58 or later) and fflate:
+
+```sh
+npx expo install expo-sqlite expo-file-system expo-asset
+npm install fflate
+```
+
+```ts
+import { Gunzip } from "fflate";
+import { openPlaces } from "@opencampingdb/places";
+import { expoSqliteDatabase } from "@opencampingdb/places/expo-sqlite";
+
+const places = await openPlaces({
+  sqlite: expoSqliteDatabase({
+    gunzip: Gunzip,
+    bundled: { manifest: require("./assets/ocdb/manifest.json"), database: require("./assets/ocdb/ocdb.db") },
+  }),
+  onUpdate: (result) => {
+    if (result.status === "updated") showPlacesAgain();
+  },
+});
+```
+
+- **Ship a copy.** `bundled` is the release's `manifest.json` and its `ocdb.sqlite.gz` unpacked, as an asset. The first launch copies it into the app's folder and opens it with no network. It ships inside your app, so it is not checked against a SHA-256 (the manifest has one only for the gzipped file), but its `release` row is: a format or layout the package does not read is refused. [`examples/expo/scripts/bundle-release.mjs`](examples/expo/scripts/bundle-release.mjs) downloads and checks the latest one before a build. Without `bundled`, the first launch downloads the whole database and waits for it.
+- **Every later launch** opens the copy in the folder at once and checks for a newer release afterwards, as the NDJSON backend does.
+- **Updates.** When the manifest lists a path of changesets from the open release, the package downloads and checks each one, then applies them all in one transaction on a connection of its own. Otherwise, or when the changesets do not apply, it downloads the whole database, checks it against the manifest's `bytes` and `sha256`, unpacks it to a new file and swaps it in. The last good copy stays open until then, and on disk until the new one is named in the folder.
+- **Native where Expo has it.** Downloads, the SHA-256 check (`File.digest`) and SQLite run natively. Expo has no native gunzip, so `gunzip` (fflate's streaming `Gunzip`) unpacks the database in JavaScript, 256 KB of compressed data at a time between native file reads, so the app keeps running while it works.
+- **Layouts.** The package reads database layouts 3 and 4 (`SUPPORTED_LAYOUT_VERSIONS`). A release of another layout, or of a newer `format_version`, is answered `format_unsupported` and the last good copy stays open. On layout 4, `near` reads the `places_cells` grid; on layout 3 the `places (lat, lon)` index. Both finish with the exact distance.
+- **Full-text search** (the layout 4 `places_search` table) is not exposed: the NDJSON backend cannot answer it the same way. Open the database yourself if you need it.
+- `all()` reads and parses every place on its first call, which is slow on a phone. Use `near` and `get`.
+- The folder defaults to `opencampingdb-sqlite` in the document directory; pass `directory` and `folder` to change it. Open one `Places` per folder at a time, and treat the database as read only: changesets expect it exactly as the release left it.
+
+For another platform or SQLite library, write a `SqliteHost`: a folder of files plus `open`, `applyChangesets`, `download`, `check`, `gunzip` and `list`. `src/expo-sqlite-host.ts` is one, and `test/sqlite-helpers.ts` has one over `node:sqlite`.
 
 ### In a browser
 

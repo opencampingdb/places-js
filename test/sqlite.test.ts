@@ -1,0 +1,279 @@
+import assert from "node:assert/strict";
+import { readdirSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { after, describe, it } from "node:test";
+import { OpenError, openPlaces, type Places } from "../src/index.js";
+import { ID, MANIFEST_URL, dataVersion, fakeServer, fixturePlaces, makeRelease } from "./helpers.js";
+import { makeSqliteRelease, nodeSqliteHost, publish, removeTemporaryFolders, sqlite, temporaryFolder, type SqliteRelease } from "./sqlite-helpers.js";
+
+const skip = sqlite ? false : "node:sqlite is not in this Node";
+after(removeTemporaryFolders);
+
+/** Release 2: the named camp renamed and one place added. */
+const release2Places = () => {
+  const places = fixturePlaces().map((p) => (p.id === ID.namedCamp ? { ...p, name: "Wattle Flat Camping Area" } : p));
+  places.push({ ...fixturePlaces()[0]!, id: "ocdb_01J00000000000000000000010", name: "New Camp" });
+  return places;
+};
+
+async function openFirst(layout: number, extra: { bundled?: SqliteRelease } = {}) {
+  const server = fakeServer();
+  const release = publish(server, makeSqliteRelease({ layout }));
+  const folder = temporaryFolder();
+  const host = nodeSqliteHost(folder, server.fetch, extra);
+  const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: host });
+  server.requests.length = 0;
+  return { server, release, folder, host, places };
+}
+
+const reopen = (folder: string, server: ReturnType<typeof fakeServer>, options: { update?: boolean } = {}) =>
+  openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch), ...options });
+
+/** What a Connecting app sees, to compare the two backends. */
+function answers(places: Places) {
+  const near = (lat: number, lon: number, options = {}) => places.near(lat, lon, options).map(({ place, distanceKm }) => [place.id, distanceKm.toFixed(9)]);
+  return {
+    size: places.size,
+    all: places.all().map((p) => p.id),
+    dataVersion: places.dataVersion,
+    attribution: places.attribution,
+    info: { ...places.info, source: undefined },
+    near: [
+      near(-35, 149),
+      near(-35, 149, { radiusKm: 2, groups: ["overnight"] }),
+      near(-35, 149, { kinds: ["public_toilet", "dump_point"] }),
+      near(-35, 149, { radiusKm: 5000, limit: 3 }),
+      near(-35, 149, { radiusKm: 20000 }),
+      near(-35, 149, { kinds: [] }),
+      near(-35, 149, { limit: 0 }),
+    ],
+    get: [ID.namedCamp, ID.merged, ID.removed, ID.unknownKind].map((id) => places.get(id)),
+    resolve: [ID.namedCamp, ID.merged, ID.removed].map((id) => places.resolveId(id)),
+    names: places.all().map((p) => places.displayName(p)),
+  };
+}
+
+for (const layout of [3, 4]) {
+  describe(`the SQLite backend, layout ${layout}`, { skip }, () => {
+    it("downloads the database on first launch and answers as the NDJSON backend does", async () => {
+      const { places, release } = await openFirst(layout);
+      assert.equal(places.info.source, "download");
+      assert.deepEqual(places.lastUpdate, { status: "updated", dataVersion: dataVersion(1), stored: true });
+      const server = fakeServer();
+      server.publish(makeRelease());
+      const ndjson = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL });
+      assert.deepEqual(answers(places), answers(ndjson));
+      assert.equal(places.get(ID.merged)?.id, ID.kept);
+      assert.equal(places.get(ID.removed), undefined);
+      assert.equal(release.layout, layout);
+    });
+
+    it("opens the stored copy at once on the next launch, with no network", async () => {
+      const { server, folder } = await openFirst(layout);
+      server.setOffline(true);
+      const places = await reopen(folder, server, { update: false });
+      assert.deepEqual(server.requests, []);
+      assert.equal(places.info.source, "storage");
+      assert.equal(places.size, 8);
+      assert.equal((await places.update()).reason, "network");
+      assert.equal(places.size, 8);
+    });
+
+    it("applies a changeset when the manifest offers a path, downloading nothing else", async () => {
+      const { server, release, host, places, folder } = await openFirst(layout);
+      const next = publish(server, makeSqliteRelease({ n: 2, layout, places: release2Places(), from: [release] }));
+      const result = await places.update();
+      assert.deepEqual(result, { status: "updated", dataVersion: dataVersion(2), stored: true });
+      assert.deepEqual(server.requests, [MANIFEST_URL, next.changesetUrls[0]]);
+      assert.deepEqual(host.log.applied, [1]);
+      assert.equal(places.size, 9);
+      assert.equal(places.get(ID.namedCamp)?.name, "Wattle Flat Camping Area");
+      assert.equal(places.info.source, "download");
+      assert.equal(places.near(-35, 149, { radiusKm: 1 }).length, 2);
+
+      server.setOffline(true);
+      const reopened = await reopen(folder, server, { update: false });
+      assert.equal(reopened.dataVersion, dataVersion(2));
+      assert.equal(reopened.get("ocdb_01J00000000000000000000010")?.name, "New Camp");
+    });
+
+    it("follows a path of several changesets, preferring a daily one", async () => {
+      const { server, release, host, places } = await openFirst(layout);
+      const two = makeSqliteRelease({ n: 2, layout, places: release2Places(), from: [release] });
+      const three = publish(server, makeSqliteRelease({ n: 3, layout, places: release2Places().slice(1), from: [two], daily: [release], carry: two }));
+      assert.equal((await places.update()).status, "updated");
+      assert.deepEqual(server.requests, [MANIFEST_URL, three.changesetUrls[1]]);
+
+      const four = publish(server, makeSqliteRelease({ n: 4, layout, places: release2Places(), from: [three], carry: three }));
+      // From 3 there is one file; check a longer path too, from a fresh copy of release 1.
+      const fresh = await openFirst(layout);
+      // The carried entries point at the files release 3 published.
+      publish(fresh.server, three);
+      publish(fresh.server, four);
+      fresh.server.requests.length = 0;
+      assert.equal((await fresh.places.update()).dataVersion, dataVersion(4));
+      assert.equal(fresh.server.requests.length, 3); // the manifest, the daily changeset to 3, then 3 to 4
+      assert.deepEqual(fresh.host.log.applied, [2]);
+      assert.equal(fresh.places.size, 9);
+      assert.equal(host.log.applied.length, 1);
+    });
+
+    it("downloads the whole database when there is no path", async () => {
+      const { server, places } = await openFirst(layout);
+      const next = publish(server, makeSqliteRelease({ n: 2, layout, places: release2Places() }));
+      const result = await places.update();
+      assert.deepEqual(result, { status: "updated", dataVersion: dataVersion(2), stored: true });
+      assert.deepEqual(server.requests, [MANIFEST_URL, next.databaseUrl]);
+      assert.equal(places.size, 9);
+    });
+
+    it("downloads the whole database when the changesets do not apply, and does not try them again", async () => {
+      const server = fakeServer();
+      const release = publish(server, makeSqliteRelease({ layout }));
+      const folder = temporaryFolder();
+      const failing = nodeSqliteHost(folder, server.fetch, { failApply: true });
+      const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: failing });
+      const next = publish(server, makeSqliteRelease({ n: 2, layout, places: release2Places(), from: [release] }));
+      server.damage(next.databaseUrl);
+      server.requests.length = 0;
+      const first = await places.update();
+      assert.equal(first.status, "failed");
+      assert.equal(first.reason, "checksum");
+      assert.match(first.message ?? "", /changesets did not apply/);
+      assert.equal(places.dataVersion, dataVersion(1));
+      assert.deepEqual(server.requests, [MANIFEST_URL, next.changesetUrls[0], next.databaseUrl]);
+
+      server.repair(next.databaseUrl);
+      server.requests.length = 0;
+      const second = await places.update();
+      assert.equal(second.status, "updated");
+      assert.deepEqual(server.requests, [MANIFEST_URL, next.databaseUrl]);
+      assert.equal(places.get(ID.namedCamp)?.name, "Wattle Flat Camping Area");
+    });
+
+    it("refuses a layout or format it does not read and keeps the last good copy", async () => {
+      const { server, places, folder } = await openFirst(layout);
+      publish(server, makeSqliteRelease({ n: 2, layout: 5 }));
+      const newLayout = await places.update();
+      assert.equal(newLayout.status, "format_unsupported");
+      assert.match(newLayout.message ?? "", /layout_version 5/);
+      publish(server, makeSqliteRelease({ n: 3, layout, formatVersion: 14 }));
+      assert.equal((await places.update()).status, "format_unsupported");
+      assert.deepEqual(server.requests, [MANIFEST_URL, MANIFEST_URL]);
+      assert.equal(places.dataVersion, dataVersion(1));
+      const reopened = await reopen(folder, server, { update: false });
+      assert.equal(reopened.dataVersion, dataVersion(1));
+    });
+
+    it("keeps the open copy when a download fails its checksum", async () => {
+      const { server, release, places } = await openFirst(layout);
+      const next = publish(server, makeSqliteRelease({ n: 2, layout, places: release2Places(), from: [release] }));
+      server.damage(next.changesetUrls[0]!);
+      const result = await places.update();
+      assert.equal(result.status, "failed");
+      assert.equal(result.reason, "checksum");
+      assert.equal(places.get(ID.namedCamp)?.name, "Wattle Flat Camp");
+    });
+  });
+}
+
+describe("the SQLite backend", { skip }, () => {
+  it("opens the bundled database with no network, and the newer of it and the stored copy", async () => {
+    const server = fakeServer();
+    server.setOffline(true);
+    const bundled = makeSqliteRelease({ n: 2, places: release2Places() });
+    const folder = temporaryFolder();
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { bundled }), update: false });
+    assert.equal(places.info.source, "bundled");
+    assert.equal(places.size, 9);
+
+    // The next launch opens the copy it made, without copying again.
+    const again = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { bundled }), update: false });
+    assert.equal(again.info.source, "storage");
+    assert.equal(readdirSync(folder).filter((f) => f.endsWith(".db")).length, 1);
+
+    // An older bundled copy does not replace a newer stored one; a newer one does.
+    const older = makeSqliteRelease({ n: 1 });
+    assert.equal((await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { bundled: older }), update: false })).dataVersion, dataVersion(2));
+    const newer = makeSqliteRelease({ n: 3, layout: 4 });
+    const updated = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { bundled: newer }), update: false });
+    assert.equal(updated.dataVersion, dataVersion(3));
+    assert.equal(updated.info.source, "bundled");
+    assert.equal(readdirSync(folder).filter((f) => f.endsWith(".db")).length, 1);
+  });
+
+  it("throws OpenError when there is no copy and no network", async () => {
+    const server = fakeServer();
+    server.setOffline(true);
+    await assert.rejects(openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(temporaryFolder(), server.fetch) }), (error: unknown) => error instanceof OpenError && error.reason === "network");
+  });
+
+  it("keeps the new release open but says it was not stored when the pointer cannot be written", async () => {
+    const { server, places, folder } = await openFirst(3);
+    publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));
+    const failing = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { failPointer: true }), update: false });
+    const result = await failing.update();
+    assert.equal(result.status, "updated");
+    assert.equal(result.stored, false);
+    assert.equal(failing.size, 9);
+    server.setOffline(true);
+    assert.equal((await reopen(folder, server, { update: false })).dataVersion, dataVersion(1));
+    assert.equal(places.dataVersion, dataVersion(1));
+  });
+
+  it("tidies files a stopped run left behind", async () => {
+    const { server, folder } = await openFirst(3);
+    for (const name of ["ocdb-old.db", "ocdb-old.db-journal", "download-database.gz", "changeset-0.gz", "notes.txt"]) await writeFile(join(folder, name), "x");
+    await reopen(folder, server, { update: false });
+    const left = readdirSync(folder).sort();
+    assert.ok(left.includes("notes.txt"));
+    assert.deepEqual(left.filter((f) => f.startsWith("ocdb-") || f.startsWith("download-") || f.startsWith("changeset-")).length, 1);
+  });
+
+  it("refuses storage, bundled, gunzip and sha256 alongside sqlite", async () => {
+    const server = fakeServer();
+    await assert.rejects(openPlaces({ sqlite: nodeSqliteHost(temporaryFolder(), server.fetch), gunzip: (b) => b }), TypeError);
+  });
+
+  it("finds the same places near any point as the NDJSON backend, across longitude 180 and near the poles", async () => {
+    // Places scattered over the globe, thicker near the poles and longitude 180, from a fixed seed.
+    let seed = 7;
+    const random = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+    const template = fixturePlaces()[0]!;
+    const scattered = Array.from({ length: 400 }, (_, i) => {
+      const lat = i % 4 === 0 ? 85 + random() * 5 : i % 4 === 1 ? -90 + random() * 5 : -90 + random() * 180;
+      const lon = i % 3 === 0 ? 179 + random() * 2 - (random() < 0.5 ? 360 : 0) : -180 + random() * 360;
+      return { ...template, id: `ocdb_01J${String(i).padStart(23, "0")}`, location: { lat, lon: Math.max(-180, Math.min(180, lon)) } };
+    });
+    scattered.push({ ...template, id: "ocdb_01J0000000000000000000east", location: { lat: -16.5, lon: 180 } });
+    scattered.push({ ...template, id: "ocdb_01J0000000000000000000west", location: { lat: -16.5, lon: -180 } });
+    scattered.push({ ...template, id: "ocdb_01J00000000000000000000pole", location: { lat: 90, lon: 0 } });
+    const server = fakeServer();
+    server.publish(makeRelease({ places: scattered }));
+    const ndjson = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL });
+    for (const layout of [3, 4]) {
+      const sqlServer = fakeServer();
+      publish(sqlServer, makeSqliteRelease({ layout, places: scattered }));
+      const db = await openPlaces({ fetch: sqlServer.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(temporaryFolder(), sqlServer.fetch) });
+      const points: Array<[number, number, number]> = [
+        [-16.5, 179.99, 5],
+        [-16.5, -179.99, 5],
+        [90, 0, 300],
+        [-90, 45, 500],
+        [89.9, 179.9, 50],
+        [0, 0, 20000],
+      ];
+      for (let i = 0; i < 60; i++) points.push([-90 + random() * 180, -180 + random() * 360, [10, 200, 1500, 6000][i % 4]!]);
+      for (const [lat, lon, radiusKm] of points) {
+        const want = ndjson.near(lat, lon, { radiusKm, limit: 1000 }).map((n) => n.place.id);
+        const got = db.near(lat, lon, { radiusKm, limit: 1000 }).map((n) => n.place.id);
+        assert.deepEqual(got, want, `layout ${layout}, ${radiusKm} km of ${lat}, ${lon}`);
+      }
+      assert.deepEqual(
+        db.near(-16.5, 179.99, { radiusKm: 5 }).map((n) => n.place.id).sort(),
+        ["ocdb_01J0000000000000000000east", "ocdb_01J0000000000000000000west"],
+      );
+    }
+  });
+});

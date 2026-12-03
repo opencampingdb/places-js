@@ -47,6 +47,9 @@ jobs:
       - name: Install the example
         working-directory: examples/expo
         run: npm ci --ignore-scripts
+      - name: Download the database the example ships
+        working-directory: examples/expo
+        run: node scripts/bundle-release.mjs
       - name: Typecheck the example
         working-directory: examples/expo
         run: npx tsc --noEmit

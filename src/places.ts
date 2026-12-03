@@ -3,6 +3,7 @@ import { ATTRIBUTION, displayName as displayNameOf, type DisplayName } from "./d
 import { Grid, distanceKm } from "./grid.js";
 import { ReleaseError, builtInGunzip, decodeText, encodeText, parseManifest, readRelease, verify, type Gunzip, type LoadedRelease, type Manifest, type ManifestFile, type Readers, type ReleaseProblem } from "./release.js";
 import type { Sha256 } from "./sha256.js";
+import { openSqlitePlaces, type SqliteHost } from "./sqlite.js";
 import { memoryStorage, type ReleaseStorage } from "./storage.js";
 
 /** Where the data repository publishes the newest release's manifest. */
@@ -69,6 +70,15 @@ export interface OpenOptions {
    * CORS headers). The result must still be https.
    */
   rewriteUrl?: (url: string) => string | undefined;
+  /**
+   * Read the release's SQLite database (`ocdb.sqlite.gz`) instead of its
+   * NDJSON files, through this host, such as `expoSqliteDatabase()` from
+   * `@opencampingdb/places/expo-sqlite`. The database opens at once with no
+   * unpacking or parsing, and updates apply the release's changesets when
+   * the manifest offers a path. The host keeps the files and the bundled
+   * copy, so `storage`, `bundled`, `gunzip` and `sha256` are not used with it.
+   */
+  sqlite?: SqliteHost | undefined;
 }
 
 /** What `update()` did. */
@@ -77,7 +87,8 @@ export interface UpdateResult {
    * `up_to_date`: the manifest's `data_version` is the one already open, so
    * nothing was downloaded. `updated`: a new release was checked, stored and
    * opened. `format_unsupported`: the manifest's `format_version` is newer
-   * than this package reads, so the last good copy stays open. `failed`:
+   * than this package reads, or, with the SQLite backend, its database's
+   * `layout_version` is not one it reads, so the last good copy stays open. `failed`:
    * see `reason`; the last good copy stays open.
    */
   status: "up_to_date" | "updated" | "format_unsupported" | "failed";
@@ -91,7 +102,11 @@ export interface UpdateResult {
    * older copy again. `message` says why.
    */
   stored?: boolean;
-  /** What went wrong, when `status` is `failed` or `format_unsupported`, or `stored` is false. */
+  /**
+   * What went wrong, when `status` is `failed` or `format_unsupported`, or
+   * `stored` is false. With the SQLite backend it also says when changesets
+   * did not apply and the whole database was downloaded instead.
+   */
   message?: string;
 }
 
@@ -141,7 +156,11 @@ export interface Places {
   readonly attribution: string;
   /** How many places the release holds. */
   readonly size: number;
-  /** Every place, in release order. */
+  /**
+   * Every place, in release order (by id with the SQLite backend, which
+   * reads and parses them all on the first call: use `near` and `get` where
+   * you can).
+   */
   all(): readonly Place[];
   /** The place with this id, following a merged id to the place it became. Undefined when the id was removed. */
   get(id: string): Place | undefined;
@@ -205,6 +224,74 @@ const generatedTime = (manifest: Manifest) => {
   return Number.isNaN(time) ? -Infinity : time;
 };
 
+/** When the manifest was last fetched, from storage, or 0. */
+export async function readLastChecked(storage: ReleaseStorage): Promise<number> {
+  try {
+    const bytes = await storage.read(CHECKED_KEY);
+    const value = bytes ? (JSON.parse(decodeText(bytes)) as { checked_at?: unknown }).checked_at : undefined;
+    return typeof value === "number" && Number.isFinite(value) ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Notes that a check has finished. */
+export async function markChecked(storage: ReleaseStorage): Promise<void> {
+  try {
+    await storage.write(CHECKED_KEY, encodeText(JSON.stringify({ checked_at: Date.now() })));
+  } catch {
+    // Without it the next open checks again, which is harmless.
+  }
+}
+
+/** Checks `near`'s arguments and fills in its defaults. */
+export function nearArgs(lat: number, lon: number, options: NearOptions) {
+  if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180) {
+    throw new RangeError("near: lat must be between -90 and 90 and lon between -180 and 180");
+  }
+  const radiusKm = options.radiusKm ?? 25;
+  const limit = options.limit ?? 50;
+  if (!(radiusKm >= 0) || !Number.isFinite(radiusKm)) throw new RangeError("near: radiusKm must be a number 0 or more");
+  if (!Number.isInteger(limit) || limit < 0) throw new RangeError("near: limit must be a whole number 0 or more");
+  const kinds = options.kinds ? new Set<string>(options.kinds) : null;
+  const groups = options.groups ? new Set<string>(options.groups) : null;
+  return { radiusKm, limit, kinds, groups };
+}
+
+/** The nearest `limit` places, nearest first, by id where two are as near. */
+export function nearest(found: NearbyPlace[], limit: number): NearbyPlace[] {
+  found.sort((a, b) => a.distanceKm - b.distanceKm || (a.place.id < b.place.id ? -1 : 1));
+  return found.slice(0, limit);
+}
+
+/**
+ * `update()` over a function that runs one check: a call made while a check
+ * runs gets that check's result, and `onUpdate` hears each result once the
+ * check has finished.
+ */
+export function shareUpdates(run: (signal?: AbortSignal) => Promise<UpdateResult>, onUpdate: OpenOptions["onUpdate"]): Places["update"] {
+  let running: Promise<UpdateResult> | null = null;
+  return (updateOptions = {}) => {
+    if (!running) {
+      running = run(updateOptions.signal)
+        .finally(() => {
+          running = null;
+        })
+        .then((result) => {
+          // After `running` is cleared, so a handler that calls update() starts a new check.
+          try {
+            const handled = onUpdate?.(result);
+            if (handled && typeof handled.then === "function") handled.then(undefined, () => {});
+          } catch {
+            // The app's own handler failing must not change what update() answers.
+          }
+          return result;
+        });
+    }
+    return running;
+  };
+}
+
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /**
@@ -218,9 +305,6 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
   const storage = options.storage ?? memoryStorage();
   const manifestUrl = options.manifestUrl ?? DEFAULT_MANIFEST_URL;
   const fetchFn: FetchLike | undefined = options.fetch ?? (typeof globalThis.fetch === "function" ? (globalThis.fetch.bind(globalThis) as unknown as FetchLike) : undefined);
-  const gunzip = options.gunzip ?? builtInGunzip();
-  if (!gunzip) throw new TypeError("openPlaces: this runtime has no DecompressionStream, so pass a gunzip option");
-  const readers: Readers = { gunzip, sha256: options.sha256 };
   const rewrite = options.rewriteUrl ?? ((url: string) => url);
 
   async function get(url: string, signal?: AbortSignal): Promise<Uint8Array> {
@@ -247,6 +331,17 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
   }
 
   const textOf = (value: string | Uint8Array | object) => (value instanceof Uint8Array ? decodeText(value) : value);
+
+  if (options.sqlite) {
+    if (options.storage || options.bundled || options.gunzip || options.sha256) {
+      throw new TypeError("openPlaces: with sqlite, the host keeps the files and the bundled copy, so do not pass storage, bundled, gunzip or sha256");
+    }
+    return openSqlitePlaces(options, options.sqlite, { get, fileUrl, manifestUrl });
+  }
+
+  const gunzip = options.gunzip ?? builtInGunzip();
+  if (!gunzip) throw new TypeError("openPlaces: this runtime has no DecompressionStream, so pass a gunzip option");
+  const readers: Readers = { gunzip, sha256: options.sha256 };
 
   /** The stored manifest, or null when there is none or it cannot be read. */
   async function storedManifest(): Promise<Manifest | null> {
@@ -305,16 +400,7 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
     }
   }
 
-  /** When the manifest was last fetched, from storage, or 0. */
-  async function lastChecked(): Promise<number> {
-    try {
-      const bytes = await storage.read(CHECKED_KEY);
-      const value = bytes ? (JSON.parse(decodeText(bytes)) as { checked_at?: unknown }).checked_at : undefined;
-      return typeof value === "number" && Number.isFinite(value) ? value : 0;
-    } catch {
-      return 0;
-    }
-  }
+  const lastChecked = () => readLastChecked(storage);
 
   const failed = (reason: UpdateFailure, error: unknown): { reason: UpdateFailure; message: string } => ({ reason, message: message(error) });
   const reasonOf = (problem: ReleaseProblem): UpdateFailure => (problem === "format" ? "manifest" : problem);
@@ -341,11 +427,7 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
     } finally {
       // Written once the check has finished, so an app stopped half way
       // through a download checks again on its next open.
-      try {
-        await storage.write(CHECKED_KEY, encodeText(JSON.stringify({ checked_at: Date.now() })));
-      } catch {
-        // Without it the next open checks again, which is harmless.
-      }
+      await markChecked(storage);
     }
   }
 
@@ -427,7 +509,6 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
   }
 
   let current: Open = open;
-  let running: Promise<UpdateResult> | null = null;
 
   async function runUpdate(signal?: AbortSignal): Promise<UpdateResult> {
     const result = await fetchLatest(current.release.manifest.data_version, signal);
@@ -474,15 +555,7 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
       return resolved === undefined ? undefined : current.byId.get(resolved);
     },
     near(lat, lon, nearOptions = {}) {
-      if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180) {
-        throw new RangeError("near: lat must be between -90 and 90 and lon between -180 and 180");
-      }
-      const radiusKm = nearOptions.radiusKm ?? 25;
-      const limit = nearOptions.limit ?? 50;
-      if (!(radiusKm >= 0) || !Number.isFinite(radiusKm)) throw new RangeError("near: radiusKm must be a number 0 or more");
-      if (!Number.isInteger(limit) || limit < 0) throw new RangeError("near: limit must be a whole number 0 or more");
-      const kinds = nearOptions.kinds ? new Set<string>(nearOptions.kinds) : null;
-      const groups = nearOptions.groups ? new Set<string>(nearOptions.groups) : null;
+      const { radiusKm, limit, kinds, groups } = nearArgs(lat, lon, nearOptions);
       const found: NearbyPlace[] = [];
       for (const place of current.grid.candidates(lat, lon, radiusKm)) {
         if (kinds && !kinds.has(place.kind)) continue;
@@ -490,31 +563,12 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
         const d = distanceKm(lat, lon, place.location.lat, place.location.lon);
         if (d <= radiusKm) found.push({ place, distanceKm: d });
       }
-      found.sort((a, b) => a.distanceKm - b.distanceKm || (a.place.id < b.place.id ? -1 : 1));
-      return found.slice(0, limit);
+      return nearest(found, limit);
     },
     displayName(place) {
       return displayNameOf(place);
     },
-    update(updateOptions = {}) {
-      if (!running) {
-        running = runUpdate(updateOptions.signal)
-          .finally(() => {
-            running = null;
-          })
-          .then((result) => {
-            // After `running` is cleared, so a handler that calls update() starts a new check.
-            try {
-              const handled = options.onUpdate?.(result);
-              if (handled && typeof handled.then === "function") handled.then(undefined, () => {});
-            } catch {
-              // The app's own handler failing must not change what update() answers.
-            }
-            return result;
-          });
-      }
-      return running;
-    },
+    update: shareUpdates(runUpdate, options.onUpdate),
   };
 
   // With a copy open, the check runs after openPlaces returns, so a slow or

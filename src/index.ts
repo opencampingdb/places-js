@@ -9,3 +9,5 @@ export type { Gunzip } from "./release.js";
 export type { Sha256 } from "./sha256.js";
 export { KINDS } from "./generated.js";
 export type { Facts, FactSource, Group, Kind, Place } from "./generated.js";
+export { SUPPORTED_LAYOUT_VERSIONS } from "./sqlite.js";
+export type { BundledDatabase, SqlValue, SqliteConnection, SqliteHost } from "./sqlite.js";

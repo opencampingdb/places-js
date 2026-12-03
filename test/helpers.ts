@@ -95,6 +95,10 @@ export function fakeServer() {
       files.set(release.mergedUrl, release.mergedGz);
       return release;
     },
+    /** Serves bytes at a url, the manifest's own included. */
+    serve(url: string, bytes: Uint8Array) {
+      files.set(url, bytes);
+    },
     /** Every request fails as if there were no network. */
     setOffline(value: boolean) {
       offline = value;
@@ -102,6 +106,10 @@ export function fakeServer() {
     /** The url answers with one byte changed, as a damaged download would. */
     damage(url: string) {
       broken.add(url);
+    },
+    /** The url answers as published again. */
+    repair(url: string) {
+      broken.delete(url);
     },
     fetch: (async (url) => {
       requests.push(url);

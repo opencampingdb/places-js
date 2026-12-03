@@ -1,6 +1,6 @@
 {
   "name": "@opencampingdb/places",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Read Open Camping DB releases in Node, browsers and React Native.",
   "license": "Apache-2.0",
   "type": "module",
@@ -19,6 +19,10 @@
     "./expo": {
       "types": "./dist/expo.d.ts",
       "default": "./dist/expo.js"
+    },
+    "./expo-sqlite": {
+      "types": "./dist/expo-sqlite.d.ts",
+      "default": "./dist/expo-sqlite.js"
     },
     "./package.json": "./package.json"
   },
@@ -55,10 +59,18 @@
     "prepublishOnly": "npm run build"
   },
   "peerDependencies": {
-    "expo-file-system": ">=58.0.0"
+    "expo-asset": ">=58.0.0",
+    "expo-file-system": ">=58.0.0",
+    "expo-sqlite": ">=58.0.0"
   },
   "peerDependenciesMeta": {
+    "expo-asset": {
+      "optional": true
+    },
     "expo-file-system": {
+      "optional": true
+    },
+    "expo-sqlite": {
       "optional": true
     }
   },
