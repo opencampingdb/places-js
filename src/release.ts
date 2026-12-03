@@ -99,12 +99,22 @@ export function parseManifest(value: unknown): Manifest {
 
 const DATA_VERSION_TIME = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z-/;
 
+/** How far ahead of the clock a release time may be and still be read. */
+const FUTURE_SLACK_MS = 24 * 60 * 60 * 1000;
+
 /**
  * When a release was made, in milliseconds since 1970: the commit time its
  * `data_version` starts with (`<yyyymmdd>T<hhmmss>Z-<short sha>`, as the
- * feedback SDK reads it), else its `generated` time, else undefined.
+ * feedback SDK reads it), else its `generated` time, else undefined. A time
+ * more than a day ahead of the clock is undefined too, so a release dated in
+ * the future can never hold back every later one.
  */
 export function releaseTime(dataVersion: string, generated?: string | null): number | undefined {
+  const time = statedTime(dataVersion, generated);
+  return time !== undefined && time <= Date.now() + FUTURE_SLACK_MS ? time : undefined;
+}
+
+function statedTime(dataVersion: string, generated?: string | null): number | undefined {
   const match = DATA_VERSION_TIME.exec(dataVersion);
   if (match) {
     const [year, month, day, hour, minute, second] = match.slice(1, 7).map(Number) as [number, number, number, number, number, number];

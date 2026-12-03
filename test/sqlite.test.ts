@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
-import { OpenError, openPlaces, type Places } from "../src/index.js";
+import { OpenError, SUPPORTED_LAYOUT_VERSIONS, openPlaces, type Places } from "../src/index.js";
 import { ID, MANIFEST_URL, dataVersion, fakeServer, fixturePlaces, makeRelease } from "./helpers.js";
 import { makeSqliteRelease, nodeSqliteHost, publish, removeTemporaryFolders, sqlite, temporaryFolder, type SqliteRelease } from "./sqlite-helpers.js";
 
@@ -339,6 +339,138 @@ describe("the SQLite backend", { skip }, () => {
     const later = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { bundled }), update: false });
     assert.equal(later.dataVersion, dataVersion(2));
     assert.equal(later.info.source, "storage");
+  });
+
+  it("copies the bundled database once when the stored file is not a database or holds no release row", async () => {
+    const corruptions: Record<string, (path: string) => void> = {
+      "8 KB of 0x07": (path) => writeFileSync(path, new Uint8Array(8192).fill(7)),
+      "an empty release table": (path) => {
+        const db = new sqlite!.DatabaseSync(path);
+        db.exec("CREATE TABLE release (id INTEGER PRIMARY KEY, data_version TEXT, release TEXT, generated TEXT, format_version INTEGER, format_minor INTEGER, layout_version INTEGER, licence TEXT, attribution TEXT)");
+        db.close();
+      },
+      "no release table": (path) => {
+        const db = new sqlite!.DatabaseSync(path);
+        db.exec("CREATE TABLE other (id INTEGER)");
+        db.close();
+      },
+    };
+    for (const [name, corrupt] of Object.entries(corruptions)) {
+      const server = fakeServer();
+      server.setOffline(true);
+      const folder = temporaryFolder();
+      corrupt(join(folder, "ocdb-bad.db"));
+      writeFileSync(join(folder, "database.json"), JSON.stringify({ file: "ocdb-bad.db" }));
+      const bundled = makeSqliteRelease({ n: 1 });
+      let copies = 0;
+      const sources: string[] = [];
+      for (let launch = 0; launch < 3; launch++) {
+        const host = nodeSqliteHost(folder, server.fetch, { bundled });
+        const copyTo = host.bundled!.copyTo;
+        host.bundled!.copyTo = async (file) => {
+          copies++;
+          await copyTo(file);
+        };
+        const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: host, update: false });
+        assert.equal(places.dataVersion, dataVersion(1), name);
+        sources.push(places.info.source);
+      }
+      assert.equal(copies, 1, name);
+      assert.deepEqual(sources, ["bundled", "storage", "storage"], name);
+      assert.ok(!readdirSync(folder).includes("ocdb-bad.db"), name);
+    }
+  });
+
+  it("names the open copy and removes a stored file that does not open once an update answers up_to_date or older_release", async () => {
+    for (const { bundledN, manifestN, status } of [
+      { bundledN: 1, manifestN: 1, status: "up_to_date" },
+      { bundledN: 3, manifestN: 1, status: "older_release" },
+    ]) {
+      const server = fakeServer();
+      publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));
+      const folder = temporaryFolder();
+      await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch) });
+      const stored = JSON.parse(readFileSync(join(folder, "database.json"), "utf8")).file as string;
+      publish(server, makeSqliteRelease({ n: manifestN }));
+      const bundled = makeSqliteRelease({ n: bundledN });
+      const locked = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { bundled, failOpen: (file) => file === stored }), update: false });
+      assert.equal(locked.info.source, "bundled");
+      assert.equal((await locked.update()).status, status);
+      const named = JSON.parse(readFileSync(join(folder, "database.json"), "utf8")).file as string;
+      assert.notEqual(named, stored, status);
+      assert.ok(!readdirSync(folder).includes(stored), status);
+      assert.deepEqual(readdirSync(folder).filter((f) => f.endsWith(".db")), [named], status);
+
+      server.setOffline(true);
+      const later = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { bundled }), update: false });
+      assert.equal(later.info.source, "storage", status);
+      assert.equal(later.dataVersion, dataVersion(bundledN), status);
+    }
+  });
+
+  it("keeps the stored file the pointer names when the pointer to a newer bundled copy cannot be written", async () => {
+    const { server, folder } = await openFirst(3);
+    server.setOffline(true);
+    const bundled = makeSqliteRelease({ n: 2, places: release2Places() });
+    const failing = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { bundled, failPointer: true }), update: false });
+    assert.equal(failing.dataVersion, dataVersion(2));
+    assert.equal(failing.info.source, "bundled");
+    const stored = JSON.parse(readFileSync(join(folder, "database.json"), "utf8")).file as string;
+    assert.ok(readdirSync(folder).includes(stored));
+    const reopened = await reopen(folder, server, { update: false });
+    assert.equal(reopened.dataVersion, dataVersion(1));
+    assert.equal(reopened.info.source, "storage");
+  });
+
+  it("downloads a database again after an upgrade that reads the layout it was refused for", async () => {
+    const { server, folder, places } = await openFirst(3);
+    const next = publish(server, makeSqliteRelease({ n: 2, layout: 5, edit: (m) => (m.layout_version = 3) }));
+    assert.equal((await places.update()).status, "format_unsupported");
+    const layouts = SUPPORTED_LAYOUT_VERSIONS as number[];
+    layouts.push(5);
+    try {
+      server.requests.length = 0;
+      const upgraded = await reopen(folder, server, { update: false });
+      assert.deepEqual(await upgraded.update(), { status: "updated", dataVersion: dataVersion(2), stored: true });
+      assert.deepEqual(server.requests, [MANIFEST_URL, next.databaseUrl]);
+    } finally {
+      layouts.splice(layouts.indexOf(5), 1);
+    }
+  });
+
+  it("keeps a stored copy whose release time cannot be read rather than take an older bundled one", async () => {
+    const server = fakeServer();
+    publish(server, makeSqliteRelease({ n: 2, places: release2Places(), dataVersion: "unreadable-release", generated: "not a time" }));
+    const folder = temporaryFolder();
+    await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch) });
+    const stored = JSON.parse(readFileSync(join(folder, "database.json"), "utf8")).file as string;
+    server.setOffline(true);
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { bundled: makeSqliteRelease({ n: 1 }) }), update: false });
+    assert.equal(places.dataVersion, "unreadable-release");
+    assert.equal(places.info.source, "storage");
+    assert.deepEqual(readdirSync(folder).filter((f) => f.endsWith(".db")), [stored]);
+
+    // An unreadable bundled time does not replace a readable stored copy either.
+    const other = temporaryFolder();
+    publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));
+    server.setOffline(false);
+    await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(other, server.fetch) });
+    server.setOffline(true);
+    const bundled = makeSqliteRelease({ n: 3, dataVersion: "unreadable-bundle", generated: "not a time" });
+    const kept = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(other, server.fetch, { bundled }), update: false });
+    assert.equal(kept.dataVersion, dataVersion(2));
+    assert.equal(kept.info.source, "storage");
+  });
+
+  it("ignores a release time more than a day ahead, so it never refuses a later update", async () => {
+    const server = fakeServer();
+    publish(server, makeSqliteRelease({ n: 9, dataVersion: "20991201T000000Z-0000009", generated: "2099-12-01T00:00:00Z" }));
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(temporaryFolder(), server.fetch) });
+    const next = publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));
+    server.requests.length = 0;
+    assert.deepEqual(await places.update(), { status: "updated", dataVersion: dataVersion(2), stored: true });
+    assert.deepEqual(server.requests, [MANIFEST_URL, next.databaseUrl]);
+    assert.equal(places.size, 9);
   });
 
   it("never fetches a changeset from outside the release downloads the database is in", async () => {

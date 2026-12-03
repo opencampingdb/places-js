@@ -10,7 +10,6 @@ import {
   isOlderRelease,
   parseManifest,
   readRelease,
-  releaseTime,
   underDownloads,
   verify,
   type Downloads,
@@ -241,8 +240,6 @@ function index(release: LoadedRelease, source: ReleaseInfo["source"]): Open {
   for (const place of release.places) byId.set(place.id, place);
   return { release, source, byId, grid: new Grid(release.places) };
 }
-
-const timeOf = (manifest: Manifest) => releaseTime(manifest.data_version, manifest.generated) ?? -Infinity;
 
 /** When the manifest was last fetched, from storage, or 0. */
 export async function readLastChecked(storage: ReleaseStorage): Promise<number> {
@@ -521,7 +518,9 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
       bundleError = error;
     }
   }
-  candidates.sort((a, b) => timeOf(b.manifest) - timeOf(a.manifest) || (a.source === "storage" ? -1 : 1));
+  // The bundled copy goes first only when both times are read and it is the newer: a stored copy is
+  // never passed over for a time that cannot be read.
+  candidates.sort((a, b) => (isOlderRelease(a.manifest, b.manifest) ? 1 : isOlderRelease(b.manifest, a.manifest) ? -1 : a.source === "storage" ? -1 : 1));
   let open: Open | null = null;
   for (const candidate of candidates) {
     const release = await candidate.read();

@@ -194,6 +194,34 @@ describe("checking for an update", () => {
     assert.equal(fromBundle.info.source, "bundled");
   });
 
+  it("prefers the stored copy to a bundled one when either release time cannot be read", async () => {
+    const unreadable = makeRelease({ n: 2, dataVersion: "unreadable-release", generated: "not a time" });
+    const cases = [
+      { stored: unreadable, bundled: makeRelease({ n: 1 }) },
+      { stored: release2(), bundled: makeRelease({ n: 3, dataVersion: "unreadable-release", generated: "not a time" }) },
+    ];
+    for (const { stored, bundled } of cases) {
+      const storage = memoryStorage();
+      const server = fakeServer();
+      server.publish(stored);
+      await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage });
+      server.setOffline(true);
+      const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage, bundled: { manifest: bundled.manifestBytes, places: bundled.placesGz, merged: bundled.mergedGz }, update: false });
+      assert.equal(places.dataVersion, stored.manifest.data_version);
+      assert.equal(places.info.source, "storage");
+    }
+  });
+
+  it("ignores a release time more than a day ahead, so it never refuses a later update", async () => {
+    const storage = memoryStorage();
+    const server = fakeServer();
+    server.publish(makeRelease({ n: 9, dataVersion: "20991201T000000Z-0000009", generated: "2099-12-01T00:00:00Z" }));
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage });
+    server.publish(release2());
+    assert.deepEqual(await places.update(), { status: "updated", dataVersion: dataVersion(2), stored: true });
+    assert.equal(places.size, 9);
+  });
+
   it("keeps the open release when the network fails", async () => {
     const { server, places } = await openRelease1();
     server.publish(release2());
