@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "main": "index.ts",
   "dependencies": {
-    "@opencampingdb/feedback": "file:vendor/opencampingdb-feedback-0.43.0.tgz",
+    "@opencampingdb/feedback": "^0.44.1",
     "@opencampingdb/places": "file:../..",
     "@react-native-async-storage/async-storage": "2.2.0",
     "expo": "~58.1.1",
