@@ -3,6 +3,7 @@ import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
+import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { memoryStorage, openPlaces, type BundledRelease } from "../src/index.js";
 import { nodeFileStorage } from "../src/node.js";
@@ -27,8 +28,9 @@ describe("starting from a bundled copy", () => {
     const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, bundled: bundle(makeRelease()) });
     assert.equal(places.size, 8);
     assert.equal(places.info.source, "bundled");
-    assert.equal(places.lastUpdate?.status, "failed");
     assert.equal(places.get(ID.merged)?.id, ID.kept);
+    assert.equal((await places.update()).status, "failed");
+    assert.equal(places.dataVersion, dataVersion(1));
   });
 
   it("makes no request with update: false", async () => {
@@ -43,8 +45,11 @@ describe("starting from a bundled copy", () => {
     const server = fakeServer();
     server.publish(makeRelease({ n: 2 }));
     const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, bundled: bundle(makeRelease()) });
+    assert.equal(places.dataVersion, dataVersion(1));
+    assert.equal(places.info.source, "bundled");
+    assert.equal((await places.update()).status, "updated");
     assert.equal(places.dataVersion, dataVersion(2));
-    assert.equal(places.lastUpdate?.status, "updated");
+    assert.equal(places.info.source, "download");
   });
 
   it("prefers a newer bundled copy to an older stored one, and a newer stored one to an older bundled one", async () => {
@@ -124,6 +129,41 @@ describe("a runtime without DecompressionStream or crypto.subtle, as in React Na
     } finally {
       if (decompression) Object.defineProperty(globalThis, "DecompressionStream", decompression);
       if (crypto) Object.defineProperty(globalThis, "crypto", crypto);
+    }
+  });
+});
+
+describe("a SHA-256 digest passed in, such as a native one", () => {
+  const digest = (bytes: Uint8Array) => new Uint8Array(createHash("sha256").update(bytes).digest());
+
+  it("checks every file with it, from a download and from storage", async () => {
+    const server = fakeServer();
+    server.publish(makeRelease());
+    const storage = memoryStorage();
+    let calls = 0;
+    const sha256 = async (bytes: Uint8Array) => {
+      calls++;
+      return digest(bytes).buffer;
+    };
+    await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage, sha256 });
+    assert.equal(calls, 2);
+    const reopened = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage, sha256, update: false });
+    assert.equal(reopened.info.source, "storage");
+    assert.equal(calls, 4);
+  });
+
+  it("still refuses a damaged download", async () => {
+    const server = fakeServer();
+    const release = server.publish(makeRelease());
+    server.damage(release.placesUrl);
+    await assert.rejects(openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sha256: digest }), { name: "OpenError", reason: "checksum" });
+  });
+
+  it("refuses the files when the digest is wrong, the wrong length or throws", async () => {
+    for (const sha256 of [() => new Uint8Array(32), () => new Uint8Array(20), () => Promise.reject(new Error("no native module"))]) {
+      const server = fakeServer();
+      server.publish(makeRelease());
+      await assert.rejects(openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sha256 }), { name: "OpenError", reason: "checksum" });
     }
   });
 });

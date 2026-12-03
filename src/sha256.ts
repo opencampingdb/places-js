@@ -1,9 +1,22 @@
 /**
- * SHA-256 of bytes as lower case hex. Uses `crypto.subtle` where the runtime
- * has it (Node, browsers) and a plain JavaScript version where it does not
- * (React Native).
+ * A SHA-256 digest an app passes in, such as a native one: takes the bytes
+ * and gives the 32-byte digest. expo-crypto's `digest` and
+ * `crypto.subtle.digest` both fit once the algorithm is bound.
  */
-export async function sha256Hex(data: Uint8Array): Promise<string> {
+export type Sha256 = (bytes: Uint8Array<ArrayBuffer>) => Promise<ArrayBuffer | Uint8Array> | ArrayBuffer | Uint8Array;
+
+/**
+ * SHA-256 of bytes as lower case hex. Uses `digest` when one is given, else
+ * `crypto.subtle` where the runtime has it (Node, browsers), else a plain
+ * JavaScript version (React Native, where it is slow on a large release).
+ */
+export async function sha256Hex(data: Uint8Array, digest?: Sha256): Promise<string> {
+  if (digest) {
+    const out = await digest(data as Uint8Array<ArrayBuffer>);
+    const bytes = out instanceof Uint8Array ? out : new Uint8Array(out);
+    if (bytes.length !== 32) throw new TypeError(`the sha256 option gave ${bytes.length} bytes, not 32`);
+    return toHex(bytes);
+  }
   const subtle = (globalThis as { crypto?: { subtle?: { digest?: unknown } } }).crypto?.subtle;
   if (subtle && typeof subtle.digest === "function") {
     const digest = await (subtle as SubtleCrypto).digest("SHA-256", data as Uint8Array<ArrayBuffer>);
