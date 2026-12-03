@@ -1,0 +1,480 @@
+import type { Group, Kind, Place } from "./generated.js";
+import { ATTRIBUTION, displayName as displayNameOf, type DisplayName } from "./display.js";
+import { Grid, distanceKm } from "./grid.js";
+import { ReleaseError, builtInGunzip, decodeText, encodeText, parseManifest, readRelease, verify, type Gunzip, type LoadedRelease, type Manifest, type ManifestFile, type ReleaseProblem } from "./release.js";
+import { memoryStorage, type ReleaseStorage } from "./storage.js";
+
+/** Where the data repository publishes the newest release's manifest. */
+export const DEFAULT_MANIFEST_URL = "https://github.com/opencampingdb/data/releases/latest/download/manifest.json";
+
+/** The fetch the package uses. `globalThis.fetch` fits, and must follow redirects. */
+export type FetchLike = (
+  url: string,
+  init: { method: "GET"; headers: Record<string, string>; signal?: AbortSignal },
+) => Promise<{ status: number; arrayBuffer(): Promise<ArrayBuffer> }>;
+
+/** A release shipped inside the app, so the first launch works with no network. */
+export interface BundledRelease {
+  /** The release's manifest.json, as text, bytes or a parsed object. */
+  manifest: string | Uint8Array | object;
+  /** The release's places.ndjson.gz. */
+  places: Uint8Array;
+  /** The release's merged.ndjson.gz, when its manifest lists one. */
+  merged?: Uint8Array | undefined;
+}
+
+export interface OpenOptions {
+  /**
+   * Where the release is kept between runs. Defaults to memory, which keeps
+   * nothing between runs. Open one `Places` per storage at a time.
+   */
+  storage?: ReleaseStorage | undefined;
+  /** A release shipped with the app, or a function that loads one. Read when storage holds nothing newer. */
+  bundled?: BundledRelease | (() => Promise<BundledRelease>) | undefined;
+  /**
+   * Whether `openPlaces` checks for a newer release when it already has a
+   * copy. Defaults to true, and then it checks at most once an hour
+   * (`CHECK_INTERVAL_MS`) and waits for the check. With false, it makes no
+   * request unless it has no copy at all, and the app calls `update()` when
+   * it chooses, for a start that never waits on the network.
+   */
+  update?: boolean | undefined;
+  /** Defaults to `DEFAULT_MANIFEST_URL`. */
+  manifestUrl?: string | undefined;
+  /** Defaults to `globalThis.fetch`. */
+  fetch?: FetchLike | undefined;
+  /** Defaults to `DecompressionStream`. Pass one where that is missing, as in React Native. */
+  gunzip?: Gunzip | undefined;
+  /**
+   * Changes a data file's url before it is fetched, for example to fetch
+   * through your own server from a web page (GitHub's download links send no
+   * CORS headers). The result must still be https.
+   */
+  rewriteUrl?: (url: string) => string | undefined;
+}
+
+/** What `update()` did. */
+export interface UpdateResult {
+  /**
+   * `up_to_date`: the manifest's `data_version` is the one already open, so
+   * nothing was downloaded. `updated`: a new release was checked, stored and
+   * opened. `format_unsupported`: the manifest's `format_version` is newer
+   * than this package reads, so the last good copy stays open. `failed`:
+   * see `reason`; the last good copy stays open.
+   */
+  status: "up_to_date" | "updated" | "format_unsupported" | "failed";
+  /** The release open after the call. */
+  dataVersion: string;
+  /** Set when `status` is `failed`. */
+  reason?: UpdateFailure;
+  /**
+   * Set when `status` is `updated`: false when the new release is open but
+   * could not be stored (a full disk, say), so the next run starts from the
+   * older copy again. `message` says why.
+   */
+  stored?: boolean;
+  /** What went wrong, when `status` is `failed` or `format_unsupported`, or `stored` is false. */
+  message?: string;
+}
+
+/**
+ * Why an update failed. `network`: a request failed or answered other than
+ * 2xx. `manifest`: the manifest could not be read. `checksum`: a file's size or
+ * SHA-256 is not the manifest's. `gunzip`, `parse`: a checked file did not
+ * decompress or read. `storage`: the new release could not be stored.
+ */
+export type UpdateFailure = "network" | "manifest" | "checksum" | "gunzip" | "parse" | "storage";
+
+export interface NearOptions {
+  /** How far to look, in kilometres. Defaults to 25. */
+  radiusKm?: number | undefined;
+  /** Only these kinds. */
+  kinds?: readonly Kind[] | undefined;
+  /** Only these groups, such as `overnight` for places to stay. */
+  groups?: readonly Group[] | undefined;
+  /** The most places to return, nearest first. Defaults to 50. */
+  limit?: number | undefined;
+}
+
+export interface NearbyPlace {
+  place: Place;
+  distanceKm: number;
+}
+
+/** What the open release is. */
+export interface ReleaseInfo {
+  dataVersion: string;
+  formatVersion: number;
+  formatMinor: number;
+  /** The release tag, such as `data-20261202T203104Z`. */
+  release?: string;
+  /** When the release was made, UTC. */
+  generated?: string;
+  licence?: string;
+  /** Where the open copy came from. */
+  source: "download" | "storage" | "bundled";
+}
+
+/** An open release. `update()` swaps in a newer one in place. */
+export interface Places {
+  readonly info: ReleaseInfo;
+  readonly dataVersion: string;
+  /** The attribution line to show wherever the data appears. */
+  readonly attribution: string;
+  /** How many places the release holds. */
+  readonly size: number;
+  /** Every place, in release order. */
+  all(): readonly Place[];
+  /** The place with this id, following a merged id to the place it became. Undefined when the id was removed. */
+  get(id: string): Place | undefined;
+  /** The id a stored id now points at (itself, or the place it was merged into), or undefined when it was removed. */
+  resolveId(id: string): string | undefined;
+  /** Places within `radiusKm` of a point, nearest first. */
+  near(lat: number, lon: number, options?: NearOptions): NearbyPlace[];
+  /** The place's name, else its Label, else its kind's label. */
+  displayName(place: Place): DisplayName;
+  /** The result of the last `update()`, including the one `openPlaces` ran, or null before any. */
+  readonly lastUpdate: UpdateResult | null;
+  /**
+   * Fetch the manifest and, only when its `data_version` differs from the
+   * open one, download, check, store and open the new release. Never throws.
+   * A call made while another runs gets the running one's result, so the
+   * first call's `signal` also stops it for the others.
+   */
+  update(options?: { signal?: AbortSignal | undefined }): Promise<UpdateResult>;
+}
+
+/** Thrown by `openPlaces` when there is no copy to open and none could be downloaded. */
+export class OpenError extends Error {
+  constructor(
+    readonly reason: UpdateFailure | "format_unsupported",
+    message: string,
+  ) {
+    super(message);
+    this.name = "OpenError";
+  }
+}
+
+const MANIFEST_KEY = "manifest.json";
+const CHECKED_KEY = "last-check.json";
+
+/** `openPlaces` checks for a newer release at most this often (one hour, as the data repository asks). `update()` always checks. */
+export const CHECK_INTERVAL_MS = 60 * 60 * 1000;
+const placesKey = (manifest: Manifest) => `places-${manifest.places.sha256}.ndjson.gz`;
+const mergedKey = (manifest: Manifest) => (manifest.merged ? `merged-${manifest.merged.sha256}.ndjson.gz` : null);
+
+class FetchFailed extends Error {
+  override name = "FetchFailed";
+}
+
+interface Open {
+  release: LoadedRelease;
+  source: ReleaseInfo["source"];
+  byId: Map<string, Place>;
+  grid: Grid;
+}
+
+function index(release: LoadedRelease, source: ReleaseInfo["source"]): Open {
+  const byId = new Map<string, Place>();
+  for (const place of release.places) byId.set(place.id, place);
+  return { release, source, byId, grid: new Grid(release.places) };
+}
+
+const generatedTime = (manifest: Manifest) => {
+  const time = manifest.generated ? Date.parse(manifest.generated) : NaN;
+  return Number.isNaN(time) ? -Infinity : time;
+};
+
+const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/**
+ * Open the newest Open Camping DB release a Connecting app can read: the copy
+ * in storage or the bundled copy, whichever is newer, and then the latest
+ * release from GitHub when it is newer still. With no copy at all, the latest
+ * release is downloaded, and `OpenError` is thrown if that fails.
+ */
+export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
+  const storage = options.storage ?? memoryStorage();
+  const manifestUrl = options.manifestUrl ?? DEFAULT_MANIFEST_URL;
+  const fetchFn: FetchLike | undefined = options.fetch ?? (typeof globalThis.fetch === "function" ? (globalThis.fetch.bind(globalThis) as unknown as FetchLike) : undefined);
+  const gunzip = options.gunzip ?? builtInGunzip();
+  if (!gunzip) throw new TypeError("openPlaces: this runtime has no DecompressionStream, so pass a gunzip option");
+  const rewrite = options.rewriteUrl ?? ((url: string) => url);
+
+  async function get(url: string, signal?: AbortSignal): Promise<Uint8Array> {
+    if (!fetchFn) throw new FetchFailed("this runtime has no fetch, so pass a fetch option");
+    let res: Awaited<ReturnType<FetchLike>>;
+    try {
+      res = await fetchFn(url, { method: "GET", headers: { accept: "*/*" }, ...(signal ? { signal } : {}) });
+    } catch (error) {
+      throw new FetchFailed(`${url}: ${message(error)}`);
+    }
+    if (res.status < 200 || res.status > 299) throw new FetchFailed(`${url}: HTTP ${res.status}`);
+    try {
+      return new Uint8Array(await res.arrayBuffer());
+    } catch (error) {
+      throw new FetchFailed(`${url}: ${message(error)}`);
+    }
+  }
+
+  function fileUrl(entry: ManifestFile): string {
+    const url = rewrite(entry.url);
+    // Checked as text, not with URL, whose support varies across React Native versions.
+    if (typeof url !== "string" || !/^https:\/\/[^\s/?#]+[^\s]*$/i.test(url)) throw new ReleaseError("manifest", `${entry.file} url is not https`);
+    return url;
+  }
+
+  const textOf = (value: string | Uint8Array | object) => (value instanceof Uint8Array ? decodeText(value) : value);
+
+  /** The stored manifest, or null when there is none or it cannot be read. */
+  async function storedManifest(): Promise<Manifest | null> {
+    try {
+      const stored = await storage.read(MANIFEST_KEY);
+      return stored ? parseManifest(decodeText(stored)) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** The stored release, or null when a file is missing or does not check out. */
+  async function readStored(manifest: Manifest): Promise<LoadedRelease | null> {
+    try {
+      const placesGz = await storage.read(placesKey(manifest));
+      if (!placesGz) return null;
+      const key = mergedKey(manifest);
+      const mergedGz = key ? await storage.read(key) : null;
+      return await readRelease(manifest, placesGz, mergedGz, gunzip!);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Downloads, checks and reads a release, without storing it. */
+  async function download(manifest: Manifest, signal?: AbortSignal) {
+    const placesGz = await get(fileUrl(manifest.places), signal);
+    await verify(placesGz, manifest.places);
+    let mergedGz: Uint8Array | null = null;
+    if (manifest.merged) {
+      mergedGz = await get(fileUrl(manifest.merged), signal);
+      await verify(mergedGz, manifest.merged);
+    }
+    const release = await readRelease(manifest, placesGz, mergedGz, gunzip!, true);
+    return { release, placesGz, mergedGz };
+  }
+
+  /** Stores a checked release: data files first, the manifest last, then the old files go. */
+  async function store(manifest: Manifest, manifestBytes: Uint8Array, placesGz: Uint8Array, mergedGz: Uint8Array | null) {
+    const previous = await storedManifest();
+    await storage.write(placesKey(manifest), placesGz);
+    const key = mergedKey(manifest);
+    if (key && mergedGz) await storage.write(key, mergedGz);
+    await storage.write(MANIFEST_KEY, manifestBytes);
+    if (previous) {
+      const keep = new Set([placesKey(manifest), key]);
+      for (const old of [placesKey(previous), mergedKey(previous)]) {
+        if (old && !keep.has(old)) {
+          try {
+            await storage.remove(old);
+          } catch {
+            // A file left behind takes space but does no harm.
+          }
+        }
+      }
+    }
+  }
+
+  /** When the manifest was last fetched, from storage, or 0. */
+  async function lastChecked(): Promise<number> {
+    try {
+      const bytes = await storage.read(CHECKED_KEY);
+      const value = bytes ? (JSON.parse(decodeText(bytes)) as { checked_at?: unknown }).checked_at : undefined;
+      return typeof value === "number" && Number.isFinite(value) ? value : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  const failed = (reason: UpdateFailure, error: unknown): { reason: UpdateFailure; message: string } => ({ reason, message: message(error) });
+  const reasonOf = (problem: ReleaseProblem): UpdateFailure => (problem === "format" ? "manifest" : problem);
+
+  /**
+   * Fetches the manifest and, when its data_version is not `current`, the
+   * release. Answers what happened, never throws. A release that checks out
+   * but cannot be stored is still answered `updated`, with `storageError`.
+   */
+  async function fetchLatest(current: string | null, signal?: AbortSignal): Promise<
+    | { status: "up_to_date" }
+    | { status: "format_unsupported"; message: string }
+    | { status: "failed"; reason: UpdateFailure; message: string }
+    | { status: "updated"; release: LoadedRelease; storageError?: string }
+  > {
+    let manifestBytes: Uint8Array;
+    try {
+      manifestBytes = await get(manifestUrl, signal);
+    } catch (error) {
+      return { status: "failed", ...failed("network", error) };
+    }
+    try {
+      await storage.write(CHECKED_KEY, encodeText(JSON.stringify({ checked_at: Date.now() })));
+    } catch {
+      // Without it the next open checks again, which is harmless.
+    }
+    let manifest: Manifest;
+    try {
+      manifest = parseManifest(decodeText(manifestBytes));
+    } catch (error) {
+      if (error instanceof ReleaseError && error.problem === "format") return { status: "format_unsupported", message: error.message };
+      return { status: "failed", ...failed("manifest", error) };
+    }
+    if (manifest.data_version === current) return { status: "up_to_date" };
+    let downloaded: Awaited<ReturnType<typeof download>>;
+    try {
+      downloaded = await download(manifest, signal);
+    } catch (error) {
+      if (error instanceof ReleaseError) return { status: "failed", ...failed(reasonOf(error.problem), error) };
+      return { status: "failed", ...failed("network", error) };
+    }
+    try {
+      await store(manifest, manifestBytes, downloaded.placesGz, downloaded.mergedGz);
+    } catch (error) {
+      return { status: "updated", release: downloaded.release, storageError: message(error) };
+    }
+    return { status: "updated", release: downloaded.release };
+  }
+
+  const updatedResult = (dataVersion: string, storageError: string | undefined): UpdateResult =>
+    storageError === undefined ? { status: "updated", dataVersion, stored: true } : { status: "updated", dataVersion, stored: false, message: storageError };
+
+  // The newer of the stored and bundled copies, by their manifests' `generated`
+  // time. Only that one is read; the other is read only if it fails.
+  type Candidate = { manifest: Manifest; source: "storage" | "bundled"; read: () => Promise<LoadedRelease | null> };
+  const candidates: Candidate[] = [];
+  let bundleError: unknown = null;
+  const storedM = await storedManifest();
+  if (storedM) candidates.push({ manifest: storedM, source: "storage", read: () => readStored(storedM) });
+  if (options.bundled) {
+    try {
+      const bundle = typeof options.bundled === "function" ? await options.bundled() : options.bundled;
+      const bundleManifest = parseManifest(textOf(bundle.manifest));
+      candidates.push({
+        manifest: bundleManifest,
+        source: "bundled",
+        read: async () => {
+          try {
+            return await readRelease(bundleManifest, bundle.places, bundle.merged ?? null, gunzip!);
+          } catch (error) {
+            bundleError = error;
+            return null;
+          }
+        },
+      });
+    } catch (error) {
+      bundleError = error;
+    }
+  }
+  candidates.sort((a, b) => generatedTime(b.manifest) - generatedTime(a.manifest) || (a.source === "storage" ? -1 : 1));
+  let open: Open | null = null;
+  for (const candidate of candidates) {
+    const release = await candidate.read();
+    if (release) {
+      open = index(release, candidate.source);
+      break;
+    }
+  }
+
+  let lastUpdate: UpdateResult | null = null;
+  if (!open) {
+    const result = await fetchLatest(null);
+    if (result.status === "updated") {
+      open = index(result.release, "download");
+      lastUpdate = updatedResult(result.release.manifest.data_version, result.storageError);
+    } else if (result.status === "format_unsupported") throw new OpenError("format_unsupported", result.message);
+    else if (result.status === "failed") {
+      const extra = bundleError ? ` (the bundled copy could not be read: ${message(bundleError)})` : "";
+      throw new OpenError(result.reason, `no copy to open and the download failed: ${result.message}${extra}`);
+    } else throw new OpenError("manifest", "no copy to open");
+  }
+
+  let current: Open = open;
+  let running: Promise<UpdateResult> | null = null;
+
+  async function runUpdate(signal?: AbortSignal): Promise<UpdateResult> {
+    const result = await fetchLatest(current.release.manifest.data_version, signal);
+    if (result.status === "updated") current = index(result.release, "download");
+    const dataVersion = current.release.manifest.data_version;
+    if (result.status === "updated") lastUpdate = updatedResult(dataVersion, result.storageError);
+    else if (result.status === "up_to_date") lastUpdate = { status: "up_to_date", dataVersion };
+    else if (result.status === "format_unsupported") lastUpdate = { status: "format_unsupported", dataVersion, message: result.message };
+    else lastUpdate = { status: "failed", dataVersion, reason: result.reason, message: result.message };
+    return lastUpdate;
+  }
+
+  const places: Places = {
+    get info() {
+      const m = current.release.manifest;
+      const info: ReleaseInfo = { dataVersion: m.data_version, formatVersion: m.format_version, formatMinor: m.format_minor, source: current.source };
+      if (m.release !== undefined) info.release = m.release;
+      if (m.generated !== undefined) info.generated = m.generated;
+      if (m.licence !== undefined) info.licence = m.licence;
+      return info;
+    },
+    get dataVersion() {
+      return current.release.manifest.data_version;
+    },
+    get attribution() {
+      return current.release.manifest.attribution ?? ATTRIBUTION;
+    },
+    get lastUpdate() {
+      return lastUpdate;
+    },
+    get size() {
+      return current.release.places.length;
+    },
+    all() {
+      return current.release.places;
+    },
+    resolveId(id) {
+      if (current.byId.has(id)) return id;
+      const into = current.release.redirects.get(id);
+      return into !== undefined && current.byId.has(into) ? into : undefined;
+    },
+    get(id) {
+      const resolved = places.resolveId(id);
+      return resolved === undefined ? undefined : current.byId.get(resolved);
+    },
+    near(lat, lon, nearOptions = {}) {
+      if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180) {
+        throw new RangeError("near: lat must be between -90 and 90 and lon between -180 and 180");
+      }
+      const radiusKm = nearOptions.radiusKm ?? 25;
+      const limit = nearOptions.limit ?? 50;
+      if (!(radiusKm >= 0) || !Number.isFinite(radiusKm)) throw new RangeError("near: radiusKm must be a number 0 or more");
+      if (!Number.isInteger(limit) || limit < 0) throw new RangeError("near: limit must be a whole number 0 or more");
+      const kinds = nearOptions.kinds ? new Set<string>(nearOptions.kinds) : null;
+      const groups = nearOptions.groups ? new Set<string>(nearOptions.groups) : null;
+      const found: NearbyPlace[] = [];
+      for (const place of current.grid.candidates(lat, lon, radiusKm)) {
+        if (kinds && !kinds.has(place.kind)) continue;
+        if (groups && !groups.has(place.group)) continue;
+        const d = distanceKm(lat, lon, place.location.lat, place.location.lon);
+        if (d <= radiusKm) found.push({ place, distanceKm: d });
+      }
+      found.sort((a, b) => a.distanceKm - b.distanceKm || (a.place.id < b.place.id ? -1 : 1));
+      return found.slice(0, limit);
+    },
+    displayName(place) {
+      return displayNameOf(place);
+    },
+    update(updateOptions = {}) {
+      if (!running) {
+        running = runUpdate(updateOptions.signal).finally(() => {
+          running = null;
+        });
+      }
+      return running;
+    },
+  };
+
+  if (open.source !== "download" && options.update !== false && Date.now() - (await lastChecked()) >= CHECK_INTERVAL_MS) await places.update();
+  return places;
+}

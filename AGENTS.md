@@ -1,0 +1,29 @@
+# Agents working in this repository
+
+Open Camping DB is neutral. Nothing specific to any app, company or person that uses it goes in this repository: not in code, tests, examples, docs, configuration, commit messages, issues or pull requests. Examples use `example-app` and `com.example.app`. The Neutral workflow fails when a file or commit message matches the organisation's list of terms.
+
+This repository holds `@opencampingdb/places`, the package a Connecting app (an app that reads Open Camping DB releases) uses to read them. Keep it generic: a capability one app needs belongs here only when any Connecting app could use it.
+
+## Running the checks
+
+```sh
+npm ci
+npm run typecheck
+npm test          # compiles src and test to .test-build, then runs node --test
+npm run build     # writes dist
+node scripts/check-dist.mjs
+```
+
+Tests go through the public API against the fixture release in `test/fixtures/release`, served by a fake fetch (`test/helpers.ts`). Test what a Connecting app sees, not private helpers. They use `node:test`, so they run on every Node version the package supports (20 and later).
+
+## Rules for the code
+
+- No runtime dependencies. `src/index.ts` and everything it imports must run in Node, browsers and React Native: no Node built-ins, no Expo. `scripts/check-dist.mjs` checks this. Node code goes in `src/node.ts` and Expo code in `src/expo.ts`, each its own entry point.
+- Check every file against the manifest's `bytes` and `sha256` before using it. Never open a release whose `format_version` is newer than `SUPPORTED_FORMAT_VERSION`, and never let a failed update replace the last good copy.
+- Ignore fields, facts and manifest entries the package does not know, and keep them on the records.
+- `src/generated.ts` comes from the data repository's schema. Do not edit it: run `node scripts/generate-types.mjs <commit of opencampingdb/data>`.
+- Check the current Expo docs before changing `src/expo-storage.ts`.
+
+## Versions and publishing
+
+Bump `version` in `package.json` on every change that reaches apps: patch for a fix, minor for a new call, option, field or type, and, before 1.0.0, minor for a breaking change too, saying in the PR what apps must change. A maintainer publishes by pushing the tag `v<version>` on main: `.github/workflows/publish.yml` checks the tag matches `package.json`, runs the checks, publishes to npm with trusted publishing and provenance, and makes a GitHub release with notes. No npm token is stored anywhere. Agents do not push tags.
