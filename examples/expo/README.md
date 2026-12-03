@@ -52,18 +52,7 @@ The address must start with `https://`. With either missing, the place page says
 
 ## The feedback SDK
 
-`@opencampingdb/feedback` is not on npm yet. `vendor/opencampingdb-feedback-0.43.0.tgz` was built and packed from [opencampingdb/feedback-engine](https://github.com/opencampingdb/feedback-engine) at commit `045a15cf57fe27f2b405024312996bdafc2845a8`, as its integration guide shows:
-
-```sh
-git clone https://github.com/opencampingdb/feedback-engine.git
-cd feedback-engine
-git checkout 045a15cf57fe27f2b405024312996bdafc2845a8
-npm ci
-npm run build -w packages/sdk
-npm pack -w packages/sdk
-```
-
-Once the SDK is published, switch to the npm version: `npm install @opencampingdb/feedback`, then delete `vendor/`.
+The example installs `@opencampingdb/feedback` from npm, where each version is published from a tagged commit of [feedback-engine](https://github.com/opencampingdb/feedback-engine) with npm provenance.
 
 ## Notes for your own app
 
