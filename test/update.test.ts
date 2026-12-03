@@ -222,6 +222,18 @@ describe("checking for an update", () => {
     assert.equal(places.size, 9);
   });
 
+  it("answers a 404 as network, naming the status in message", async () => {
+    const storage = memoryStorage();
+    const { server } = await openRelease1(storage);
+    const missing = MANIFEST_URL.replace(/manifest\.json$/, "missing.json");
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: missing, storage, update: false });
+    const result = await places.update();
+    assert.equal(result.status, "failed");
+    assert.equal(result.reason, "network");
+    assert.match(result.message ?? "", /HTTP 404/);
+    assert.equal(places.dataVersion, dataVersion(1));
+  });
+
   it("keeps the open release when the network fails", async () => {
     const { server, places } = await openRelease1();
     server.publish(release2());
