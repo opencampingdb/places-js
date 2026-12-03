@@ -426,6 +426,18 @@ describe("the SQLite backend", { skip }, () => {
     assert.equal(later.dataVersion, dataVersion(4));
   });
 
+  it("downloads the manifest's release when a stored file does not open and there is no bundled copy, even if it is not newer", async () => {
+    const server = fakeServer();
+    publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));
+    const folder = temporaryFolder();
+    await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch) });
+    const stored = JSON.parse(readFileSync(join(folder, "database.json"), "utf8")).file as string;
+    publish(server, makeSqliteRelease({ n: 1 }));
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { failOpen: (file) => file === stored }) });
+    assert.equal(places.info.source, "download");
+    assert.equal(places.dataVersion, dataVersion(1));
+  });
+
   it("lets a stored file that does not open go once an update moves to a newer release", async () => {
     const server = fakeServer();
     publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));

@@ -594,8 +594,9 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
     // An older release marked latest (a stale, replayed or re-pointed manifest) is never taken:
     // it would bring back what later releases changed or took out.
     if (current && isOlderRelease(m.manifest, current.release)) return { status: "older_release", dataVersion: dataVersion() };
-    // Nor one no newer than a stored file that did not open: taking it would name it in place of that file.
-    if (unopenedRelease && (m.manifest.data_version === unopenedRelease.data_version || isOlderRelease(m.manifest, unopenedRelease))) {
+    // Nor, while a copy is open, one no newer than a stored file that did not open: taking it
+    // would name it in place of that file. With nothing open, any release beats none.
+    if (current && unopenedRelease && (m.manifest.data_version === unopenedRelease.data_version || isOlderRelease(m.manifest, unopenedRelease))) {
       return { status: "older_release", dataVersion: dataVersion() };
     }
     const database = m.database;
