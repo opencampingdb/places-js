@@ -52,7 +52,7 @@ The address must start with `https://`. With either missing, the place page says
 
 ## The feedback SDK
 
-The example installs `@opencampingdb/feedback` from npm, where each version is published from a tagged commit of [feedback-engine](https://github.com/opencampingdb/feedback-engine) with npm provenance.
+The example installs `@opencampingdb/feedback` from npm, where every release from 0.44.1 on is published from a tagged commit of [feedback-engine](https://github.com/opencampingdb/feedback-engine) with npm provenance.
 
 ## Notes for your own app
 
