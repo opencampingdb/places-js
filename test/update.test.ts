@@ -282,7 +282,7 @@ describe("checking for an update", () => {
     assert.equal((await places.update()).status, "up_to_date");
     assert.deepEqual(server.requests, [MANIFEST_URL]);
     const sha = (entry: unknown) => (entry as { sha256: string }).sha256;
-    assert.deepEqual([...keys].sort(), ["last-check.json", "manifest.json", `merged-${sha(third.manifest.merged)}.ndjson.gz`, `places-${sha(third.manifest.places)}.ndjson.gz`].sort());
+    assert.deepEqual([...keys].sort(), ["files.json", "last-check.json", "manifest.json", `merged-${sha(third.manifest.merged)}.ndjson.gz`, `places-${sha(third.manifest.places)}.ndjson.gz`].sort());
 
     server.setOffline(true);
     const again = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage, update: false });
@@ -333,6 +333,19 @@ describe("checking for an update", () => {
     assert.equal((await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage, update: false })).dataVersion, dataVersion(1));
   });
 
+  it("removes the replaced release's files later when the stored manifest could not be read", async () => {
+    const { storage, keys, fails } = faultyStorage();
+    const { server, places } = await openRelease1(storage);
+    for (const n of [2, 3]) {
+      let reads = 0;
+      if (n === 2) fails.read = (key) => key === "manifest.json" && ++reads === 1;
+      else delete fails.read;
+      server.publish(makeRelease(releaseN(n)));
+      assert.equal((await places.update()).stored, true);
+    }
+    assert.equal([...keys].filter((key) => key.startsWith("places-")).length, 1);
+  });
+
   it("removes the replaced release's files when the run stopped just after the new manifest was written", async () => {
     const { storage, keys } = faultyStorage();
     const { server } = await openRelease1(storage);
@@ -375,7 +388,6 @@ describe("checking for an update", () => {
       server.publish(makeRelease(releaseN(5)));
       assert.equal((await places.update()).stored, true);
       assert.equal([...keys].filter((key) => key.startsWith("places-")).length, 1);
-      assert.ok(!keys.has("leftovers.json"));
     });
   }
 
@@ -457,6 +469,7 @@ describe("checking for an update", () => {
     await places.update();
     const sha = (entry: unknown) => (entry as { sha256: string }).sha256;
     keys.delete("last-check.json");
+    keys.delete("files.json");
     assert.deepEqual([...keys].sort(), ["manifest.json", `merged-${sha(next.manifest.merged)}.ndjson.gz`, `places-${sha(next.manifest.places)}.ndjson.gz`].sort());
   });
 });

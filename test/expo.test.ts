@@ -78,14 +78,14 @@ describe("Expo storage", () => {
     server.publish(makeRelease());
     await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage: createExpoStorage(fs) });
     const stored = [...files.keys()].sort();
-    assert.equal(stored.length, 4); // the manifest, two data files and the time of the last check
+    assert.equal(stored.length, 5); // the manifest, two data files, the list of them and the time of the last check
     assert.ok(stored.every((uri) => uri.startsWith("file:///document/opencampingdb/") && !uri.endsWith(".tmp")));
 
     server.publish(makeRelease({ n: 2, places: [] }));
     const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage: createExpoStorage(fs) });
     assert.equal((await places.update()).status, "updated");
     assert.equal(places.size, 0);
-    assert.equal([...files.keys()].length, 4);
+    assert.equal([...files.keys()].length, 5);
 
     server.setOffline(true);
     const reopened = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage: createExpoStorage(fs) });

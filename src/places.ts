@@ -221,8 +221,8 @@ export class OpenError extends Error {
 
 const MANIFEST_KEY = "manifest.json";
 const CHECKED_KEY = "last-check.json";
-/** The data files a later store removes unless the stored manifest names them. */
-const LEFTOVERS_KEY = "leftovers.json";
+/** The data files written so far: a store removes those the stored manifest does not name. */
+const FILES_KEY = "files.json";
 
 /** `openPlaces` checks for a newer release at most this often (one hour, as the data repository asks). `update()` always checks. */
 export const CHECK_INTERVAL_MS = 60 * 60 * 1000;
@@ -428,10 +428,10 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
     }
   }
 
-  /** The files an earlier run or check may have left behind, as `store` noted them. */
-  async function readLeftovers(): Promise<string[]> {
+  /** The data files earlier stores wrote, in this run or another. */
+  async function readWritten(): Promise<string[]> {
     try {
-      const bytes = await storage.read(LEFTOVERS_KEY);
+      const bytes = await storage.read(FILES_KEY);
       const value: unknown = bytes ? JSON.parse(decodeText(bytes)) : [];
       return Array.isArray(value) ? value.filter((key): key is string => typeof key === "string" && /^(places|merged)-[0-9a-f]{64}\.ndjson\.gz$/.test(key)) : [];
     } catch {
@@ -453,11 +453,10 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
     return left;
   }
 
-  /** Notes files for a later store to remove, unless the stored manifest names them then. */
-  async function noteLeftovers(keys: readonly string[]) {
+  /** Notes the data files there are, for a later store. */
+  async function noteWritten(keys: readonly string[]) {
     try {
-      if (keys.length > 0) await storage.write(LEFTOVERS_KEY, encodeText(JSON.stringify(keys)));
-      else await storage.remove(LEFTOVERS_KEY);
+      await storage.write(FILES_KEY, encodeText(JSON.stringify([...new Set(keys)])));
     } catch {
       // At worst a file is left behind.
     }
@@ -465,34 +464,32 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
 
   /**
    * Stores a checked release: data files first, the manifest last, then the
-   * old files go. Kept as `unstored` when that fails. The files of a release
-   * that is never named are noted first, so a later store removes them, in
-   * this run or another.
+   * old files go. Kept as `unstored` when that fails. Files are noted before
+   * they are written, so a later store, in this run or another, removes those
+   * of a release that was never stored or was replaced just before a stop.
    */
   async function store(release: Unstored) {
     const { manifest, manifestBytes, placesGz, mergedGz } = release;
     const before = unstored?.manifest ?? null;
     unstored = release;
     const wanted = filesOf(manifest);
-    let leftovers = [...(await readLeftovers()), ...filesOf(before)];
+    let written = [...(await readWritten()), ...filesOf(before)];
     // While the stored manifest cannot be read, nothing says which files are the last good copy's, so none go yet.
     let named: string[] = [];
     try {
       const stored = await storage.read(MANIFEST_KEY);
       named = stored ? filesIn(stored) : [];
-      leftovers = await removeFiles(leftovers, [...wanted, ...named]);
+      written = await removeFiles(written, [...wanted, ...named]);
     } catch {
       // Noted all the same, for a later store.
     }
-    // The stored copy's own files too, in case the run stops once the new manifest is written: only
-    // files the manifest does not name by then are removed.
-    await noteLeftovers([...new Set([...leftovers, ...wanted, ...named])]);
+    await noteWritten([...written, ...wanted, ...named]);
     await storage.write(placesKey(manifest), placesGz);
     const key = mergedKey(manifest);
     if (key && mergedGz) await storage.write(key, mergedGz);
     await storage.write(MANIFEST_KEY, manifestBytes);
     unstored = null;
-    await noteLeftovers(await removeFiles([...leftovers, ...named], wanted));
+    await noteWritten([...wanted, ...(await removeFiles([...written, ...named], wanted))]);
   }
 
   const lastChecked = () => readLastChecked(storage);

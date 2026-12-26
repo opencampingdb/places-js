@@ -337,11 +337,15 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
     }
   }
 
-  async function pointer(): Promise<string | null> {
+  /** What the pointer names, or null when it names nothing. Throws when it is there but cannot be read, tried twice. */
+  async function readPointer(): Promise<{ file: string; release: { data_version: string; generated: string | null } | null } | null> {
+    const bytes = await host.read(POINTER_KEY).catch(() => host.read(POINTER_KEY));
+    if (!bytes) return null;
     try {
-      const bytes = await host.read(POINTER_KEY);
-      const file = bytes ? (JSON.parse(decodeText(bytes)) as { file?: unknown }).file : undefined;
-      return typeof file === "string" && isDatabaseFile(file) ? file : null;
+      const value = JSON.parse(decodeText(bytes)) as { file?: unknown; data_version?: unknown; generated?: unknown };
+      if (typeof value.file !== "string" || !isDatabaseFile(value.file)) return null;
+      const release = typeof value.data_version === "string" ? { data_version: value.data_version, generated: typeof value.generated === "string" ? value.generated : null } : null;
+      return { file: value.file, release };
     } catch {
       return null;
     }
@@ -351,18 +355,6 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
   // not open can still be compared with what a manifest offers.
   const writePointer = (file: string, release: ReleaseRow) =>
     host.write(POINTER_KEY, encodeText(JSON.stringify({ file, data_version: release.data_version, generated: release.generated })));
-
-  /** The release the pointer says its file holds, when it says. */
-  async function pointerRelease(): Promise<{ data_version: string; generated: string | null } | null> {
-    try {
-      const bytes = await host.read(POINTER_KEY);
-      const value = bytes ? (JSON.parse(decodeText(bytes)) as { data_version?: unknown; generated?: unknown }) : null;
-      if (!value || typeof value.data_version !== "string") return null;
-      return { data_version: value.data_version, generated: typeof value.generated === "string" ? value.generated : null };
-    } catch {
-      return null;
-    }
-  }
 
   // Whether the pointer to the open copy could not be written, and the file it then still
   // names: the next check that finds the open copy the latest writes it again.
@@ -382,16 +374,12 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
     replaced = null;
   }
 
-  /** Whether the pointer certainly does not name `file`: it was never written, or names another. */
-  async function isUnnamed(file: string): Promise<boolean> {
-    try {
-      if ((await host.read(POINTER_KEY)) === null) return true;
-    } catch {
-      return false;
-    }
-    const named = await pointer();
-    return named !== null && named !== file;
-  }
+  /** Whether the pointer certainly does not name `file`. */
+  const isUnnamed = (file: string) =>
+    readPointer().then(
+      (named) => named?.file !== file,
+      () => false,
+    );
 
   async function removeQuietly(file: string) {
     try {
@@ -401,36 +389,43 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
     }
   }
 
-  /** Removes every file of ours but those named in `keep` and the one the pointer names. */
+  /** Removes every file of ours but those named in `keep` and the one the pointer names: none while that cannot be read. */
   async function tidy(keep: readonly string[]) {
     let names: string[];
+    let named: string | undefined;
     try {
+      named = (await readPointer())?.file;
       names = await host.list();
     } catch {
       return;
     }
-    const named = await pointer();
-    const kept = named === null ? keep : [...keep, named];
+    const kept = named === undefined ? keep : [...keep, named];
     for (const name of names) if (isOwnFile(name) && !kept.some((file) => name === file || name.startsWith(`${file}-`))) await removeQuietly(name);
   }
 
   // The stored copy, then the bundled one when it is newer.
   let open: Open | null = null;
-  const storedFile = await pointer();
+  // A pointer that cannot be read is not the same as none: a phone not yet unlocked after a
+  // restart, say, cannot read it for now. The stored file it names then stays, and stays named.
+  let unread = false;
+  const stored = await readPointer().catch(() => {
+    unread = true;
+    return null;
+  });
   // A stored database that is there but did not open, twice, for a reason that may pass (it
   // is locked, say): it may be newer than the bundled copy, so it stays, and stays named, for
   // the next launch to try again. One of a format this package does not read, or that is not a
   // readable database at all, is let go, so the bundled copy is named and the file tidied away.
   let unopened: string | null = null;
   let unopenedRelease: { data_version: string; generated: string | null } | null = null;
-  if (storedFile) {
+  if (stored) {
     try {
-      open = await openFile(storedFile, "storage");
+      open = await openFile(stored.file, "storage");
     } catch (error) {
       const refused = error instanceof ReleaseError && error.problem === "format";
-      if (!refused && !isBroken(error) && (await host.list().catch(() => [] as string[])).includes(storedFile)) {
-        unopened = storedFile;
-        unopenedRelease = await pointerRelease();
+      if (!refused && !isBroken(error) && (await host.list().catch(() => [] as string[])).includes(stored.file)) {
+        unopened = stored.file;
+        unopenedRelease = stored.release;
       }
     }
   }
@@ -450,7 +445,7 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
           throw new ReleaseError("parse", "the bundled database could not be read");
         }
         try {
-          if (unopened === null) await writePointer(file, copy.release);
+          if (unopened === null && !unread) await writePointer(file, copy.release);
         } catch {
           // Opened all the same; a later check names it, or the next launch copies it again.
           unstored = true;
@@ -612,6 +607,15 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
     }
     if (!m.database) return { status: "failed", dataVersion: dataVersion(), reason: "manifest", message: "the manifest has no database" };
     if (!m.home) return { status: "failed", dataVersion: dataVersion(), reason: "manifest", message: "the manifest's database url is not https" };
+    if (unread) {
+      // It may be readable by now, and what it names was passed over: treated as a stored file that did not open.
+      const named = await readPointer().catch(() => undefined);
+      if (named !== undefined) {
+        unread = false;
+        unopened = named?.file ?? null;
+        unopenedRelease = named?.release ?? null;
+      }
+    }
     if (current && m.manifest.data_version === current.release.data_version && m.layout === current.release.layout_version) {
       await storeAgain(current);
       return { status: "up_to_date", dataVersion: dataVersion() };

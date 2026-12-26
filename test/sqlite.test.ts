@@ -264,6 +264,32 @@ describe("the SQLite backend", { skip }, () => {
     assert.equal((await reopen(folder, server, { update: false })).dataVersion, dataVersion(2));
   });
 
+  for (const writes of [true, false]) {
+    it(`keeps a stored release whose pointer cannot be read for now, when it ${writes ? "can" : "cannot"} be written`, async () => {
+      const server = fakeServer();
+      const folder = temporaryFolder();
+      const bundled = makeSqliteRelease();
+      publish(server, makeSqliteRelease({ n: 3 }));
+      await reopen(folder, server, { update: false });
+      const host = nodeSqliteHost(folder, server.fetch, { bundled, failPointer: !writes });
+      const read = host.read;
+      let locked = true;
+      host.read = async (key) => {
+        if (locked && key === "database.json") throw new Error("not permitted");
+        return read(key);
+      };
+      const open = (sqlite: typeof host) => openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite, update: false });
+      const places = await open(host);
+      assert.equal(places.dataVersion, dataVersion(1));
+      // Readable again: a stale manifest does not take the stored release's place either.
+      locked = false;
+      publish(server, makeSqliteRelease({ n: 2 }));
+      assert.equal((await places.update()).status, "older_release");
+      server.setOffline(true);
+      assert.equal((await open(nodeSqliteHost(folder, server.fetch, { bundled }))).dataVersion, dataVersion(3));
+    });
+  }
+
   it("keeps only the open database while none can be named", async () => {
     const server = fakeServer();
     const folder = temporaryFolder();
