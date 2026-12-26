@@ -47,6 +47,7 @@ export interface ExpoSqliteFileSystem {
 /** The parts of an expo-sqlite connection the SQLite host uses. */
 interface ExpoSqliteDatabase {
   getAllSync<T>(source: string, params: SqlValue[]): T[];
+  getAllAsync<T>(source: string, params: SqlValue[]): Promise<T[]>;
   closeAsync(): Promise<void>;
   withExclusiveTransactionAsync(task: (txn: ExpoSqliteDatabase) => Promise<void>): Promise<void>;
   createSessionAsync(): Promise<{ applyChangesetAsync(changeset: Uint8Array): Promise<void>; closeAsync(): Promise<void> }>;
@@ -148,6 +149,15 @@ export function createExpoSqliteHost(fs: ExpoSqliteFileSystem, sqlite: ExpoSqlit
         await db.closeAsync();
       }
     },
+    async quickCheck(name) {
+      const db = await connect(name);
+      try {
+        const [row] = await db.getAllAsync<Record<string, unknown>>("PRAGMA quick_check(1)", []);
+        return row?.quick_check;
+      } finally {
+        await db.closeAsync();
+      }
+    },
     async download(url, name, signal) {
       const target = file(name);
       if (target.exists) target.delete();
@@ -162,12 +172,15 @@ export function createExpoSqliteHost(fs: ExpoSqliteFileSystem, sqlite: ExpoSqlit
       const f = file(name);
       return { bytes: f.size, sha256: await f.digest("SHA-256") };
     },
-    async gunzip(from, to) {
+    async gunzip(from, to, limit) {
       const input = file(from).open();
       const output = fresh(to).open();
       try {
         const pieces: Uint8Array[] = [];
+        let left = limit;
         const gunzip = new options.gunzip((data) => {
+          left -= data.length;
+          if (left < 0) throw new Error(`it unpacks to more than ${limit} bytes`);
           pieces.push(data);
         });
         for (;;) {

@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { copyFileSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
+import { gzipSync } from "node:zlib";
 import { OpenError, SUPPORTED_LAYOUT_VERSIONS, openPlaces, type Places } from "../src/index.js";
-import { ID, MANIFEST_URL, dataVersion, fakeServer, fixturePlaces, makeRelease } from "./helpers.js";
+import { ID, MANIFEST_URL, dataVersion, fakeServer, fixturePlaces, makeRelease, waitFor } from "./helpers.js";
 import { makeSqliteRelease, nodeSqliteHost, publish, removeTemporaryFolders, sqlite, temporaryFolder, type SqliteRelease } from "./sqlite-helpers.js";
 
 const skip = sqlite ? false : "node:sqlite is not in this Node";
@@ -171,6 +173,7 @@ describe(`the SQLite backend, layout ${layout}`, { skip }, () => {
     const { server, release, places } = await openFirst(layout);
     const next = publish(server, makeSqliteRelease({ n: 2, layout, places: release2Places(), from: [release] }));
     server.damage(next.changesetUrls[0]!);
+    server.damage(next.databaseUrl);
     const result = await places.update();
     assert.equal(result.status, "failed");
     assert.equal(result.reason, "checksum");
@@ -709,6 +712,250 @@ describe("the SQLite backend", { skip }, () => {
       assert.deepEqual(server.requests, [MANIFEST_URL, next.databaseUrl], url);
       assert.deepEqual(host.log.applied, [], url);
     }
+  });
+
+  it("downloads the whole database when a changeset is damaged, and tries changesets again after it", async () => {
+    for (const isGzip of [true, false]) {
+      const { server, release, folder, places } = await openFirst(layout);
+      const plain = new TextEncoder().encode("plain");
+      const next = makeSqliteRelease({
+        layout,
+        n: 2,
+        places: release2Places(),
+        from: [release],
+        edit: (manifest) => {
+          if (!isGzip) Object.assign((manifest.changesets as object[])[0]!, { bytes: 5, sha256: createHash("sha256").update(plain).digest("hex") });
+        },
+      });
+      if (!isGzip) next.files.set(next.changesetUrls[0]!, plain);
+      publish(server, next);
+      if (isGzip) server.damage(next.changesetUrls[0]!);
+      const result = await places.update();
+      assert.equal(result.status, "updated");
+      assert.match(result.message ?? "", /so the whole database was downloaded/);
+      assert.deepEqual(server.requests, [MANIFEST_URL, next.changesetUrls[0], next.databaseUrl]);
+      assert.equal(places.size, 9);
+      assert.ok(!readdirSync(folder).some((name) => name === "apply-failed.txt" || name.startsWith("changeset-")));
+    }
+  });
+
+  it("takes changesets only when the manifest gives their sizes and they unpack to at most 64 MB", async () => {
+    for (const [unpacked, taken] of [
+      [64 * 1024 * 1024, true],
+      [64 * 1024 * 1024 + 1, false],
+      [undefined, false],
+    ] as const) {
+      const { server, release, host, places } = await openFirst(layout);
+      const edit = (manifest: Record<string, any>) => {
+        manifest.database.unpacked_bytes = 1024 ** 3;
+        manifest.changesets[0].unpacked_bytes = unpacked;
+      };
+      publish(server, makeSqliteRelease({ layout, n: 2, places: release2Places(), from: [release], edit }));
+      assert.equal((await places.update()).status, "updated");
+      assert.equal(host.log.applied.length, taken ? 1 : 0);
+    }
+  });
+
+  /** Release 1 with places enough to fill many pages, its stored copy damaged in the middle, where opening does not look. */
+  async function damagedCopy() {
+    const many = Array.from({ length: 400 }, (_, i) => ({ ...fixturePlaces()[0]!, id: `ocdb_01J0000000000000000000${String(i).padStart(4, "0")}` }));
+    const server = fakeServer();
+    const release = publish(server, makeSqliteRelease({ layout, places: many }));
+    const folder = temporaryFolder();
+    const launch = (options: { bundled?: SqliteRelease; update?: boolean } = {}) =>
+      openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, options.bundled ? { bundled: options.bundled } : {}), update: options.update ?? false });
+    await launch();
+    const file = join(folder, JSON.parse(readFileSync(join(folder, "database.json"), "utf8")).file);
+    const bytes = readFileSync(file);
+    const middle = Math.floor(bytes.length / 2 / 4096) * 4096;
+    bytes.fill(0, middle, middle + 80 * 1024);
+    writeFileSync(file, bytes);
+    server.requests.length = 0;
+    return { server, release, folder, launch, many };
+  }
+
+  it("downloads again a copy a read found damaged", async () => {
+    const { server, release, folder, launch } = await damagedCopy();
+    const places = await launch();
+    assert.throws(() => places.all());
+    assert.deepEqual(await places.update(), { status: "updated", dataVersion: dataVersion(1), stored: true });
+    assert.deepEqual(server.requests, [MANIFEST_URL, release.databaseUrl]);
+    assert.equal(places.all().length, 400);
+    assert.equal((await places.update()).status, "up_to_date");
+    assert.ok(!readdirSync(folder).includes("damaged.txt"));
+    assert.equal(readdirSync(folder).filter((name) => name.endsWith(".db")).length, 1);
+  });
+
+  it("replaces a copy found damaged on the next launch, from the app with no network or by a check within the hour", async () => {
+    const offline = await damagedCopy();
+    const first = await offline.launch();
+    assert.throws(() => first.search("camp"));
+    await waitFor(() => assert.ok(readdirSync(offline.folder).includes("damaged.txt")));
+    offline.server.setOffline(true);
+    const bundled = await offline.launch({ bundled: offline.release });
+    assert.equal(bundled.info.source, "bundled");
+    assert.equal(bundled.all().length, 400);
+
+    const online = await damagedCopy();
+    const second = await online.launch();
+    assert.throws(() => second.all());
+    await waitFor(() => assert.ok(readdirSync(online.folder).includes("damaged.txt")));
+    const places = await online.launch({ update: true });
+    await waitFor(() => assert.equal(places.lastUpdate?.status, "updated"));
+    assert.equal(places.all().length, 400);
+    assert.ok(!readdirSync(online.folder).includes("damaged.txt"));
+  });
+
+  it("never carries damage no read has found into the next release", async () => {
+    const { server, release, launch, many } = await damagedCopy();
+    const next = publish(server, makeSqliteRelease({ layout, n: 2, places: many, from: [release] }));
+    const places = await launch();
+    assert.equal((await places.update()).status, "updated");
+    assert.deepEqual(server.requests, [MANIFEST_URL, next.changesetUrls[0], next.databaseUrl]);
+    assert.equal(places.all().length, 400);
+  });
+
+  it("tries once at launch to replace a damaged copy, then checks as often as usual", async () => {
+    const { server, folder, launch } = await damagedCopy();
+    const first = await launch();
+    assert.throws(() => first.all());
+    await waitFor(() => assert.ok(readdirSync(folder).includes("damaged.txt")));
+    for (const [tries, expected] of [
+      [1, 1],
+      [2, 0],
+    ] as const) {
+      const host = nodeSqliteHost(folder, server.fetch);
+      host.gunzip = async () => {
+        throw new Error("ENOSPC: no space left on device");
+      };
+      const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: host });
+      if (expected) await waitFor(() => assert.equal(places.lastUpdate?.reason, "storage"));
+      await new Promise((done) => setTimeout(done, 20));
+      assert.equal(host.log.downloads.length, expected, `launch ${tries}`);
+      assert.throws(() => places.all());
+    }
+    const places = await launch();
+    assert.equal((await places.update()).status, "updated");
+    assert.equal(places.all().length, 400);
+    assert.ok(!readdirSync(folder).includes("damaged.txt"));
+  });
+
+  it("keeps the stored copy when the whole database or the bundled one is damaged", async () => {
+    const { release, folder, launch, many } = await damagedCopy();
+    const wrong = { ...release, databasePath: join(temporaryFolder(), "damaged.sqlite") };
+    copyFileSync(join(folder, JSON.parse(readFileSync(join(folder, "database.json"), "utf8")).file), wrong.databasePath);
+    const first = await launch();
+    assert.throws(() => first.all());
+    await waitFor(() => assert.ok(readdirSync(folder).includes("damaged.txt")));
+    assert.equal((await launch({ bundled: wrong })).info.source, "storage");
+
+    // Release 2 as published is damaged, and is what its manifest describes.
+    const next = makeSqliteRelease({ layout, n: 2, places: many });
+    const bytes = readFileSync(next.databasePath);
+    const middle = Math.floor(bytes.length / 2 / 4096) * 4096;
+    const gz = new Uint8Array(gzipSync(bytes.fill(0, middle, middle + 80 * 1024)));
+    Object.assign(next.manifest.database, { bytes: gz.length, sha256: createHash("sha256").update(gz).digest("hex") });
+    next.manifestBytes = new TextEncoder().encode(JSON.stringify(next.manifest));
+    next.files.set(next.databaseUrl, gz);
+    const good = await openFirst(layout);
+    publish(good.server, next);
+    for (const requests of [[MANIFEST_URL, next.databaseUrl], [MANIFEST_URL]]) {
+      good.server.requests.length = 0;
+      const result = await good.places.update();
+      assert.equal(result.reason, "parse");
+      assert.deepEqual(good.server.requests, requests);
+      assert.equal(good.places.size, 8);
+    }
+    assert.equal(readdirSync(good.folder).filter((name) => name.endsWith(".db")).length, 1);
+  });
+
+  it("downloads once, not at each launch, when a damaged copy's replacement cannot be named", async () => {
+    const { server, release, folder, launch } = await damagedCopy();
+    const first = await launch();
+    assert.throws(() => first.all());
+    await waitFor(() => assert.ok(readdirSync(folder).includes("damaged.txt")));
+    server.requests.length = 0;
+    for (let i = 0; i < 3; i++) {
+      const host = nodeSqliteHost(folder, server.fetch, { failPointer: true });
+      const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: host });
+      if (i === 0) await waitFor(() => assert.equal(places.lastUpdate?.stored, false));
+      await new Promise((done) => setTimeout(done, 20));
+    }
+    assert.deepEqual(server.requests, [MANIFEST_URL, release.databaseUrl]);
+  });
+
+  it("downloads again what was damaged on this device when there is no sound copy", async () => {
+    const release = makeSqliteRelease({ layout, n: 1 });
+    const server = fakeServer();
+    publish(server, release);
+    const folder = temporaryFolder();
+    const host = nodeSqliteHost(folder, server.fetch);
+    host.quickCheck = async () => "*** in database main ***";
+    const open = (sqlite: typeof host) => openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite, update: false });
+    await assert.rejects(open(host), /damaged/);
+    assert.equal((await open(nodeSqliteHost(folder, server.fetch))).size, 8);
+  });
+
+  it("does not take one record that is not JSON for a damaged copy", async () => {
+    const { server, folder } = await openFirst(layout);
+    const file = join(folder, JSON.parse(readFileSync(join(folder, "database.json"), "utf8")).file);
+    const db = new sqlite!.DatabaseSync(file);
+    db.prepare("UPDATE places SET record = '{' WHERE id = ?").run(ID.namedCamp);
+    db.close();
+    const places = await reopen(folder, server, { update: false });
+    assert.throws(() => places.get(ID.namedCamp));
+    places.search("caravan");
+    assert.equal((await places.update()).status, "up_to_date");
+  });
+
+  it("stops reading a database whose rows are out of order", async () => {
+    const { server, folder } = await openFirst(layout);
+    const host = nodeSqliteHost(folder, server.fetch);
+    const open = host.open;
+    host.open = async (file) => {
+      const conn = await open(file);
+      return { ...conn, all: (sql, params) => (sql.includes("WHERE id > ?") ? [{ id: "b", kind: "x" }, { id: "a", kind: "x" }] : conn.all(sql, params)) };
+    };
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: host, update: false });
+    assert.throws(() => places.search("camp"), /out of order/);
+  });
+
+  it("opens only what is on the device when told not to download", async () => {
+    const server = fakeServer();
+    const release = publish(server, makeSqliteRelease({ layout }));
+    const folder = temporaryFolder();
+    const launch = (bundled?: SqliteRelease) =>
+      openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, bundled ? { bundled } : {}), update: false, downloadWhenMissing: false });
+    await assert.rejects(launch(), (error) => error instanceof OpenError && error.reason === "no_copy");
+    assert.equal((await launch(release)).info.source, "bundled");
+    const places = await launch();
+    assert.equal(places.info.source, "storage");
+    assert.deepEqual(server.requests, []);
+    assert.equal((await places.update()).status, "up_to_date");
+  });
+
+  it("waits a day after a check that ran out of room", async () => {
+    const { server, folder } = await openFirst(layout);
+    const host = nodeSqliteHost(folder, server.fetch);
+    host.gunzip = async () => {
+      throw new Error("ENOSPC: no space left on device");
+    };
+    const full = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: host, update: false });
+    publish(server, makeSqliteRelease({ layout, n: 2 }));
+    assert.equal((await full.update()).reason, "storage");
+    const noted = join(folder, "last-check.json");
+    assert.equal(JSON.parse(readFileSync(noted, "utf8")).full, true);
+    for (const [hours, checks] of [
+      [23, false],
+      [25, true],
+    ] as const) {
+      writeFileSync(noted, JSON.stringify({ checked_at: Date.now() - hours * 3_600_000, full: true }));
+      server.requests.length = 0;
+      const places = await reopen(folder, server);
+      if (checks) await waitFor(() => assert.equal(places.lastUpdate?.status, "updated"));
+      else assert.deepEqual(server.requests, []);
+    }
+    assert.equal(JSON.parse(readFileSync(noted, "utf8")).full, undefined);
   });
 
   it("refuses a manifest url that is not https", async () => {

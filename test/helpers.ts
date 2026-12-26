@@ -128,3 +128,14 @@ export function fakeServer() {
   };
   return server;
 }
+
+/** Runs `check` until it passes, for up to a second. */
+export async function waitFor(check: () => void): Promise<void> {
+  for (const end = Date.now() + 1000; ; await new Promise((done) => setTimeout(done, 10))) {
+    try {
+      return check();
+    } catch (error) {
+      if (Date.now() > end) throw error;
+    }
+  }
+}

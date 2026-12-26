@@ -188,11 +188,22 @@ export async function verify(bytes: Uint8Array, entry: ManifestFile, digest?: Sh
   if (sum !== entry.sha256) throw new ReleaseError("checksum", `${entry.file} has SHA-256 ${sum}, the manifest says ${entry.sha256}`);
 }
 
+/** The most bytes any file may unpack to, whatever the manifest says: over six times a release's database. */
+export const MAX_UNPACKED_BYTES = 1024 ** 3;
+
 /** The gunzip this runtime has, or undefined when it has none (React Native). */
 export function builtInGunzip(): Gunzip | undefined {
   if (typeof (globalThis as { DecompressionStream?: unknown }).DecompressionStream !== "function") return undefined;
   return async (bytes) => {
-    const stream = new Blob([bytes as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new DecompressionStream("gzip") as unknown as TransformStream<Uint8Array, Uint8Array>);
+    let size = 0;
+    const limit = new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        size += chunk.length;
+        if (size > MAX_UNPACKED_BYTES) throw new Error("it unpacks to over 1 GB");
+        controller.enqueue(chunk);
+      },
+    });
+    const stream = new Blob([bytes as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new DecompressionStream("gzip") as unknown as TransformStream<Uint8Array, Uint8Array>).pipeThrough(limit);
     return new Uint8Array(await new Response(stream).arrayBuffer());
   };
 }

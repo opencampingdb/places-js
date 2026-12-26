@@ -256,8 +256,8 @@ export function nodeSqliteHost(folder: string, fetch: FetchLike, options: { bund
       const bytes = await readFile(path(file));
       return { bytes: bytes.length, sha256: sha(bytes) };
     },
-    async gunzip(from, to) {
-      writeFileSync(path(to), gunzipSync(readFileSync(path(from))));
+    async gunzip(from, to, limit) {
+      writeFileSync(path(to), gunzipSync(readFileSync(path(from)), { maxOutputLength: limit }));
     },
     list: () => readdir(folder).catch(() => []),
   };

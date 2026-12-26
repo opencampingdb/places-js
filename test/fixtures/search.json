@@ -260,6 +260,40 @@
    "facts": {},
    "fact_sources": {},
    "fact_dates": {}
+  },
+  {
+   "id": "ocdb_01J00000000000000000000114",
+   "name": "BIG4 Zanthus Holiday Park",
+   "kind": "beach_shack",
+   "group": "overnight",
+   "location": {
+    "lat": -34.1,
+    "lon": 150.0
+   },
+   "status": "open",
+   "updated": "2026-12-01T00:00:00Z",
+   "osm": null,
+   "rating": null,
+   "facts": {},
+   "fact_sources": {},
+   "fact_dates": {}
+  },
+  {
+   "id": "ocdb_01J00000000000000000000115",
+   "name": "Big 4 Zanthus Gardens",
+   "kind": "beach_shack",
+   "group": "overnight",
+   "location": {
+    "lat": -34.1,
+    "lon": 150.0
+   },
+   "status": "open",
+   "updated": "2026-12-01T00:00:00Z",
+   "osm": null,
+   "rating": null,
+   "facts": {},
+   "fact_sources": {},
+   "fact_dates": {}
   }
  ],
  "cases": [
@@ -513,6 +547,33 @@
     "no_such_kind"
    ],
    "ids": []
+  },
+  {
+   "text": "BIG4 Zanthus",
+   "ids": [
+    "ocdb_01J00000000000000000000115",
+    "ocdb_01J00000000000000000000114"
+   ]
+  },
+  {
+   "text": "big 4 zan",
+   "ids": [
+    "ocdb_01J00000000000000000000115",
+    "ocdb_01J00000000000000000000114"
+   ]
+  },
+  {
+   "text": "zanthus big4",
+   "ids": [
+    "ocdb_01J00000000000000000000115",
+    "ocdb_01J00000000000000000000114"
+   ]
+  },
+  {
+   "text": "big4 zanthus holiday park",
+   "ids": [
+    "ocdb_01J00000000000000000000114"
+   ]
   }
  ]
 }

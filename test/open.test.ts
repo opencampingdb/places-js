@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { ATTRIBUTION, ATTRIBUTION_LINKS, OpenError, displayName, kindLabel, openPlaces } from "../src/index.js";
+import { ATTRIBUTION, ATTRIBUTION_LINKS, OpenError, displayName, kindLabel, openPlaces, type FetchLike } from "../src/index.js";
 import { ID, MANIFEST_URL, dataVersion, fakeServer, fixturePlaces, makeRelease } from "./helpers.js";
 
 /** Great circle distance, for checking near() against a plain search. */
@@ -63,6 +63,38 @@ describe("opening the latest release", () => {
       assert.equal(error.reason, "network");
       return true;
     });
+  });
+
+  it("makes no request when told not to download and there is no copy", async () => {
+    const server = fakeServer();
+    server.publish(makeRelease());
+    await assert.rejects(openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, update: false, downloadWhenMissing: false }), (error: unknown) => {
+      assert.ok(error instanceof OpenError);
+      assert.equal(error.reason, "no_copy");
+      return true;
+    });
+    assert.deepEqual(server.requests, []);
+  });
+
+  it("asks for no cookies in React Native, and elsewhere leaves out a setting some servers refuse", async () => {
+    const server = fakeServer();
+    server.publish(makeRelease());
+    const settings: unknown[] = [];
+    const fetch: FetchLike = (url, init) => {
+      settings.push(init.credentials);
+      return server.fetch(url, init);
+    };
+    await openPlaces({ fetch, manifestUrl: MANIFEST_URL });
+    assert.deepEqual(settings.splice(0), [undefined, undefined, undefined]);
+    const before = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    Object.defineProperty(globalThis, "navigator", { value: { product: "ReactNative" }, configurable: true });
+    try {
+      await openPlaces({ fetch, manifestUrl: MANIFEST_URL });
+    } finally {
+      if (before) Object.defineProperty(globalThis, "navigator", before);
+      else delete (globalThis as { navigator?: unknown }).navigator;
+    }
+    assert.deepEqual(settings, ["omit", "omit", "omit"]);
   });
 
   it("throws OpenError for a damaged download, checked against the manifest's SHA-256", async () => {
