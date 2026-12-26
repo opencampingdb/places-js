@@ -108,7 +108,7 @@ for (const { place, distanceKm } of places.search("lake epp", { near: { lat: -36
 
 - Every word must start a word of the place's name, Label, kind, suburb, nearest town or state, in any order: `dump point broome` works. Capitals, accents and punctuation do not matter, and "Mt" finds "Mount".
 - The whole name comes first, then names that start with the text, names with every word, Labels, and the rest. Within each, the nearest to `near` comes first; without it they are sorted by name.
-- The first search of each release reads the words of every place into memory, some 30 MB, which holds up the JavaScript thread for a third of a second in Node and longer on a phone. So make it when a short wait does no harm, for example by calling `places.search("a", { limit: 1 })` as the search screen opens. Later searches take a few milliseconds.
+- The first search of each release reads the words of every place into memory, some 40 MB, which holds up the JavaScript thread for up to a second in Node and longer on a phone. So make it when a short wait does no harm, for example by calling `places.search("a", { limit: 1 })` as the search screen opens. Later searches take tens of milliseconds in Node.
 
 ### Places along a route
 
