@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { CHECK_INTERVAL_MS, memoryStorage, openPlaces, type FetchLike, type ReleaseStorage, type UpdateResult } from "../src/index.js";
-import { ID, MANIFEST_URL, dataVersion, fakeServer, fixturePlaces, makeRelease } from "./helpers.js";
+import { ID, MANIFEST_URL, dataVersion, fakeServer, fixturePlaces, makeRelease, waitFor } from "./helpers.js";
 
 /** Release 2: the named camp renamed and one place added. */
 function release2() {
@@ -265,6 +265,26 @@ describe("checking for an update", () => {
 
     const again = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage, update: false });
     assert.equal(again.dataVersion, dataVersion(1));
+  });
+
+  it("waits a day to check on open after a release could not be stored, as each check downloads it", async () => {
+    const { server, storage } = await openRelease1();
+    server.publish(release2());
+    const failing: ReleaseStorage = { ...storage, write: async (key, bytes) => (key === "last-check.json" ? storage.write(key, bytes) : Promise.reject(new Error("disk full"))) };
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage: failing, update: false });
+    assert.equal((await places.update()).stored, false);
+    const noted = JSON.parse(new TextDecoder().decode((await storage.read("last-check.json"))!));
+    assert.equal(noted.full, true);
+    for (const [hours, checks] of [
+      [23, false],
+      [25, true],
+    ] as const) {
+      await storage.write("last-check.json", new TextEncoder().encode(JSON.stringify({ ...noted, checked_at: Date.now() - hours * 3_600_000 })));
+      server.requests.length = 0;
+      const again = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage });
+      if (checks) await waitFor(() => assert.equal(again.lastUpdate?.stored, true));
+      else assert.deepEqual(server.requests, []);
+    }
   });
 
   it("stores a release that could not be stored on a later check, without another download", async () => {

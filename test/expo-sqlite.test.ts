@@ -104,10 +104,31 @@ describe("the Expo SQLite host", () => {
       const plain = new Uint8Array(randomBytes(size));
       const packed = new Uint8Array(gzipSync(plain));
       await host.write("in.gz", packed);
-      await host.gunzip("in.gz", "out.db");
+      await host.gunzip("in.gz", "out.db", size);
       assert.deepEqual(files.get("file:///document/opencampingdb-sqlite/out.db"), plain);
       assert.ok(reads() >= Math.ceil(packed.length / (256 * 1024)), "read in pieces");
       assert.deepEqual(await host.check("in.gz"), { bytes: packed.length, sha256: createHash("sha256").update(packed).digest("hex") });
+    }
+  });
+
+  it("stops a gunzip once it unpacks to more than the limit", async () => {
+    const { fs } = fakeFiles();
+    const host = createExpoSqliteHost(fs, noSqlite, null, { gunzip: TestGunzip });
+    await host.write("in.gz", new Uint8Array(gzipSync(new Uint8Array(1001))));
+    await assert.rejects(host.gunzip("in.gz", "out.db", 1000), /more than 1000 bytes/);
+  });
+
+  it("answers what SQLite's quick check does, on a connection it closes", async () => {
+    for (const answer of ["ok", "*** in database main ***"]) {
+      const { fs } = fakeFiles();
+      let closed = 0;
+      const db = {
+        getAllAsync: async (sql: string) => (sql === "PRAGMA quick_check(1)" ? [{ quick_check: answer }] : []),
+        closeAsync: async () => void closed++,
+      };
+      const host = createExpoSqliteHost(fs, { openDatabaseAsync: async () => db } as unknown as ExpoSqliteModule, null, { gunzip: TestGunzip });
+      assert.equal(await host.quickCheck!("ocdb-a.db"), answer);
+      assert.equal(closed, 1);
     }
   });
 

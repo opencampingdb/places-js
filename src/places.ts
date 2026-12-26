@@ -32,7 +32,7 @@ export const DEFAULT_MANIFEST_URL = "https://github.com/opencampingdb/data/relea
 /** The fetch the package uses. `globalThis.fetch` fits, and must follow redirects. */
 export type FetchLike = (
   url: string,
-  init: { method: "GET"; headers: Record<string, string>; signal?: AbortSignal },
+  init: { method: "GET"; headers: Record<string, string>; signal?: AbortSignal; credentials?: "omit" },
 ) => Promise<{ status: number; arrayBuffer(): Promise<ArrayBuffer> }>;
 
 /** A release shipped inside the app, so the first launch works with no network. */
@@ -56,12 +56,19 @@ export interface OpenOptions {
   /**
    * Whether `openPlaces` checks for a newer release when it already has a
    * copy. Defaults to true: it opens the copy at once and checks afterwards,
-   * at most once an hour (`CHECK_INTERVAL_MS`), without making the caller
-   * wait. A newer release is swapped in when the check finishes, and
+   * at most once an hour (`CHECK_INTERVAL_MS`), or a day after a check that
+   * found the disk full or could not store its release, without making the
+   * caller wait. A newer release is swapped in when the check finishes, and
    * `onUpdate` hears of it. With false, it makes no request unless it has no
    * copy at all, and the app calls `update()` when it chooses.
    */
   update?: boolean | undefined;
+  /**
+   * Whether `openPlaces` downloads the latest release when there is no copy
+   * at all. Defaults to true. With false it throws an `OpenError` whose
+   * reason is `no_copy` instead. With `update` false too, it makes no request.
+   */
+  downloadWhenMissing?: boolean | undefined;
   /**
    * Called with the result each time a check for a newer release finishes,
    * the one `openPlaces` starts on its own included. Use it to show the new
@@ -208,7 +215,7 @@ export interface Places {
    * Places by name, best match first. Every word of `text` must start a word
    * of the place's name, Label, kind, suburb, nearest town or state, in any
    * order: "lake epp", "dump point broome". Capitals, accents and
-   * punctuation do not matter, and "Mt" finds "Mount". A match on the name
+   * punctuation do not matter, and "Mt" finds "Mount" and "BIG4" finds "Big 4". A match on the name
    * comes before the others, and one that starts with the text before that.
    * The first search of each release reads the words of every place, which
    * can take a few seconds on a phone. Later searches are quick.
@@ -220,7 +227,9 @@ export interface Places {
   readonly lastUpdate: UpdateResult | null;
   /**
    * Fetch the manifest and, only when it names a release newer than the
-   * open one, download, check, store and open it. Never throws.
+   * open one, download, check, store and open it. Never throws. With the
+   * SQLite backend, when a read has found the open database damaged, it
+   * downloads the whole database, even of the same release.
    * A call made while another runs gets the running one's result, so the
    * first call's `signal` also stops it for the others. The check
    * `openPlaces` starts has no signal: a call made while it runs cannot stop
@@ -229,15 +238,20 @@ export interface Places {
   update(options?: { signal?: AbortSignal | undefined }): Promise<UpdateResult>;
 }
 
-/** Thrown by `openPlaces` when there is no copy to open and none could be downloaded. */
+/** Thrown by `openPlaces` when there is no copy to open and none could be, or was to be, downloaded. */
 export class OpenError extends Error {
   constructor(
-    readonly reason: UpdateFailure | "format_unsupported",
+    readonly reason: UpdateFailure | "format_unsupported" | "no_copy",
     message: string,
   ) {
     super(message);
     this.name = "OpenError";
   }
+}
+
+/** For `downloadWhenMissing: false`. */
+export function noCopy(why: string, bundleError: unknown, bundled: "copy" | "database"): OpenError {
+  return new OpenError("no_copy", `${why}, and none is to be downloaded${bundleError ? ` (the bundled ${bundled} could not be read: ${message(bundleError)})` : ""}`);
 }
 
 const MANIFEST_KEY = "manifest.json";
@@ -247,6 +261,8 @@ const FILES_KEY = "files.json";
 
 /** `openPlaces` checks for a newer release at most this often (one hour, as the data repository asks). `update()` always checks. */
 export const CHECK_INTERVAL_MS = 60 * 60 * 1000;
+/** How long `openPlaces` waits after a check that found the disk full or left its release open but not stored, as each one downloads the same files. */
+const CHECK_INTERVAL_WHEN_FULL_MS = 24 * 60 * 60 * 1000;
 const placesKey = (manifest: Manifest) => `places-${manifest.places.sha256}.ndjson.gz`;
 const mergedKey = (manifest: Manifest) => (manifest.merged ? `merged-${manifest.merged.sha256}.ndjson.gz` : null);
 
@@ -274,21 +290,22 @@ function* searchables(places: readonly Place[]): Generator<Searchable> {
   }
 }
 
-/** When the manifest was last fetched, from storage, or 0: also for a time still to come, noted before the clock was put right. */
-export async function readLastChecked(storage: ReleaseStorage): Promise<number> {
+/** Whether the last check was long enough ago for `openPlaces` to check again. One still to come, noted before the clock was put right, counts as due. */
+export async function isCheckDue(storage: ReleaseStorage): Promise<boolean> {
   try {
     const bytes = await storage.read(CHECKED_KEY);
-    const value = bytes ? (JSON.parse(decodeText(bytes)) as { checked_at?: unknown }).checked_at : undefined;
-    return typeof value === "number" && value <= Date.now() ? value : 0;
+    const { checked_at, full } = (bytes ? JSON.parse(decodeText(bytes)) : {}) as { checked_at?: unknown; full?: unknown };
+    const elapsed = typeof checked_at === "number" ? Date.now() - checked_at : NaN;
+    return !(elapsed >= 0 && elapsed < (full === true ? CHECK_INTERVAL_WHEN_FULL_MS : CHECK_INTERVAL_MS));
   } catch {
-    return 0;
+    return true;
   }
 }
 
-/** Notes that a check has finished. */
-export async function markChecked(storage: ReleaseStorage): Promise<void> {
+/** Notes that a check has finished, and whether for want of room. */
+export async function markChecked(storage: ReleaseStorage, full: boolean): Promise<void> {
   try {
-    await storage.write(CHECKED_KEY, encodeText(JSON.stringify({ checked_at: Date.now() })));
+    await storage.write(CHECKED_KEY, encodeText(JSON.stringify({ checked_at: Date.now(), ...(full ? { full } : {}) })));
   } catch {
     // Without it the next open checks again, which is harmless.
   }
@@ -344,6 +361,9 @@ export function shareUpdates(run: (signal?: AbortSignal) => Promise<UpdateResult
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
+/** React Native keeps and sends the host's cookies unless told not to, which would tell one device's requests from another's. Browsers send none to another site, servers keep none, and some of those refuse the setting. */
+const withoutCookies = (): { credentials?: "omit" } => ((globalThis as { navigator?: { product?: string } }).navigator?.product === "ReactNative" ? { credentials: "omit" } : {});
+
 /**
  * Open the newest Open Camping DB release a Connecting app can read. With a
  * copy in storage or bundled with the app, it opens the newer of the two at
@@ -362,7 +382,7 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
     if (!fetchFn) throw new FetchFailed("this runtime has no fetch, so pass a fetch option");
     let res: Awaited<ReturnType<FetchLike>>;
     try {
-      res = await fetchFn(url, { method: "GET", headers: { accept: "*/*" }, ...(signal ? { signal } : {}) });
+      res = await fetchFn(url, { method: "GET", headers: { accept: "*/*" }, ...(signal ? { signal } : {}), ...withoutCookies() });
     } catch (error) {
       throw new FetchFailed(`${url}: ${message(error)}`);
     }
@@ -520,8 +540,6 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
     await noteWritten([...wanted, ...(await removeFiles([...written, ...named], wanted))]);
   }
 
-  const lastChecked = () => readLastChecked(storage);
-
   const failed = (reason: UpdateFailure, error: unknown): { reason: UpdateFailure; message: string } => ({ reason, message: message(error) });
   const reasonOf = (problem: ReleaseProblem): UpdateFailure => (problem === "format" ? "manifest" : problem);
 
@@ -543,13 +561,17 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
     } catch (error) {
       return { status: "failed", ...failed("network", error) };
     }
+    let full = false;
     try {
-      return await afterManifest(manifestBytes, current, signal);
+      const result = await afterManifest(manifestBytes, current, signal);
+      // One that is open but not stored would be downloaded again by the next launch.
+      full = unstored !== null;
+      return result;
     } finally {
       // Written once the check has finished, so an app stopped half way
       // through a download checks again on its next open. Nor is one the app
       // stopped noted, so the next open checks again too.
-      if (!signal?.aborted) await markChecked(storage);
+      if (!signal?.aborted) await markChecked(storage, full);
     }
   }
 
@@ -627,6 +649,7 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
 
   let lastUpdate: UpdateResult | null = null;
   if (!open) {
+    if (options.downloadWhenMissing === false) throw noCopy("there is no copy to open", bundleError, "copy");
     const result = await fetchLatest(null);
     if (result.status === "updated") {
       open = index(result.release, "download");
@@ -724,7 +747,7 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
   // With a copy open, the check runs after openPlaces returns, so a slow or
   // missing network never holds up the app. Only with no copy at all does
   // opening wait for the download, above.
-  if (open.source !== "download" && options.update !== false && Date.now() - (await lastChecked()) >= CHECK_INTERVAL_MS) {
+  if (open.source !== "download" && options.update !== false && (await isCheckDue(storage))) {
     places.update().catch(() => {
       // update() answers failures; this only keeps a surprise off the console.
     });

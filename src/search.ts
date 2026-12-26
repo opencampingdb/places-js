@@ -49,7 +49,7 @@ interface Entry {
 
 /**
  * The words of a text, each after a space: lower case, without accents or
- * apostrophes, and "Mt" as "mount", which signs and maps write both ways.
+ * apostrophes, and "Mt" as "mount" and "BIG4" as "big 4", which signs and maps write both ways.
  */
 function fold(text: unknown): string {
   if (typeof text !== "string") return "";
@@ -58,7 +58,7 @@ function fold(text: unknown): string {
   const plain = text.replace(/['`\u00b4\u2018\u2019\u02bb\u02bc\u2032]/g, "").normalize("NFKD").toLowerCase().replace(/\p{M}/gu, "")
     // A sigma that ends its word is still a sigma.
     .replaceAll("\u03c2", "\u03c3");
-  for (const word of plain.split(/[^\p{L}\p{N}]+/u)) if (word !== "") out += word === "mt" ? " mount" : ` ${word}`;
+  for (const word of plain.split(/[^\p{L}\p{N}]+/u)) if (word !== "") out += word === "mt" ? " mount" : word === "big4" ? " big 4" : ` ${word}`;
   return out;
 }
 
