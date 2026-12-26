@@ -360,6 +360,8 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
   // names: the next check that finds the open copy the latest writes it again.
   let unstored = false;
   let replaced: string | null = null;
+  // Whether the pointer could not be read when opening, so a stored copy may be there unseen.
+  let unread = false;
 
   /** Names the open copy for the next launch when that failed before, on a full disk say. */
   async function storeAgain(copy: Open) {
@@ -370,6 +372,7 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
       return; // Still open; the next check tries again.
     }
     unstored = false;
+    unread = false;
     if (replaced !== null) await removeQuietly(replaced);
     replaced = null;
   }
@@ -407,7 +410,6 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
   let open: Open | null = null;
   // A pointer that cannot be read is not the same as none: a phone not yet unlocked after a
   // restart, say, cannot read it for now. The stored file it names then stays, and stays named.
-  let unread = false;
   const stored = await readPointer().catch(() => {
     unread = true;
     return null;
@@ -681,6 +683,7 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
       let storageError: string | undefined;
       try {
         await writePointer(next.file, next.release);
+        unread = false;
       } catch (error) {
         storageError = message(error);
       }
