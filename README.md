@@ -4,6 +4,8 @@ Read [Open Camping DB](https://github.com/opencampingdb/data) releases in Node, 
 
 TypeScript types are included. The package has no runtime dependencies.
 
+The same is in beta for [Swift](https://github.com/opencampingdb/ocdb-swift#readme) (iPhone, iPad and Mac) and [Kotlin](https://github.com/opencampingdb/ocdb-kotlin#readme) (Android): the calls answer alike.
+
 ## Which backend to use
 
 A release comes two ways, and the package reads either through the same `openPlaces` and `Places` calls:
