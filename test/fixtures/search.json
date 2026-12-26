@@ -1,0 +1,518 @@
+{
+ "places": [
+  {
+   "id": "ocdb_01J00000000000000000000101",
+   "name": "Lake Eppalock",
+   "kind": "campground",
+   "group": "overnight",
+   "location": {
+    "lat": -36.9,
+    "lon": 144.5
+   },
+   "status": "open",
+   "updated": "2026-12-01T00:00:00Z",
+   "osm": null,
+   "rating": null,
+   "facts": {
+    "address": {
+     "state": "VIC"
+    },
+    "locality": {
+     "name": "Heathcote",
+     "osm_id": 1,
+     "type": "town",
+     "distance_m": 100
+    }
+   },
+   "fact_sources": {},
+   "fact_dates": {}
+  },
+  {
+   "id": "ocdb_01J00000000000000000000102",
+   "name": "Lake Eppalock Rest Area",
+   "kind": "rest_area",
+   "group": "utility",
+   "location": {
+    "lat": -36.8,
+    "lon": 144.6
+   },
+   "status": "open",
+   "updated": "2026-12-01T00:00:00Z",
+   "osm": null,
+   "rating": null,
+   "facts": {
+    "address": {
+     "state": "VIC"
+    },
+    "locality": {
+     "name": "Heathcote",
+     "osm_id": 2,
+     "type": "town",
+     "distance_m": 100
+    }
+   },
+   "fact_sources": {},
+   "fact_dates": {}
+  },
+  {
+   "id": "ocdb_01J00000000000000000000103",
+   "name": "Camp at Lake Eppalock",
+   "kind": "free_camp",
+   "group": "overnight",
+   "location": {
+    "lat": -36.85,
+    "lon": 144.55
+   },
+   "status": "open",
+   "updated": "2026-12-01T00:00:00Z",
+   "osm": null,
+   "rating": null,
+   "facts": {},
+   "fact_sources": {},
+   "fact_dates": {}
+  },
+  {
+   "id": "ocdb_01J00000000000000000000104",
+   "name": null,
+   "kind": "campground",
+   "group": "overnight",
+   "location": {
+    "lat": -36.95,
+    "lon": 144.5
+   },
+   "status": "open",
+   "updated": "2026-12-01T00:00:00Z",
+   "osm": null,
+   "rating": null,
+   "facts": {},
+   "fact_sources": {},
+   "fact_dates": {},
+   "label": {
+    "text": "Campground by Lake Eppalock",
+    "from": "nearest_waterway"
+   }
+  },
+  {
+   "id": "ocdb_01J00000000000000000000105",
+   "name": null,
+   "kind": "dump_point",
+   "group": "utility",
+   "location": {
+    "lat": -17.96,
+    "lon": 122.24
+   },
+   "status": "open",
+   "updated": "2026-12-01T00:00:00Z",
+   "osm": null,
+   "rating": null,
+   "facts": {
+    "address": {
+     "suburb": "Broome",
+     "state": "WA"
+    }
+   },
+   "fact_sources": {},
+   "fact_dates": {}
+  },
+  {
+   "id": "ocdb_01J00000000000000000000106",
+   "name": "Cable Beach Caravan Park",
+   "kind": "caravan_park",
+   "group": "overnight",
+   "location": {
+    "lat": -17.93,
+    "lon": 122.21
+   },
+   "status": "open",
+   "updated": "2026-12-01T00:00:00Z",
+   "osm": null,
+   "rating": null,
+   "facts": {
+    "address": {
+     "suburb": "Cable Beach",
+     "state": "WA"
+    },
+    "locality": {
+     "name": "Broome",
+     "osm_id": 6,
+     "type": "town",
+     "distance_m": 100
+    }
+   },
+   "fact_sources": {},
+   "fact_dates": {}
+  },
+  {
+   "id": "ocdb_01J00000000000000000000107",
+   "name": "Mt Buller Caf\u00e9",
+   "kind": "food_and_drink",
+   "group": "services",
+   "location": {
+    "lat": -37.15,
+    "lon": 146.44
+   },
+   "status": "open",
+   "updated": "2026-12-01T00:00:00Z",
+   "osm": null,
+   "rating": null,
+   "facts": {},
+   "fact_sources": {},
+   "fact_dates": {}
+  },
+  {
+   "id": "ocdb_01J00000000000000000000108",
+   "name": "Mount Buller Lookout",
+   "kind": "lookout",
+   "group": "attraction",
+   "location": {
+    "lat": -37.14,
+    "lon": 146.43
+   },
+   "status": "open",
+   "updated": "2026-12-01T00:00:00Z",
+   "osm": null,
+   "rating": null,
+   "facts": {},
+   "fact_sources": {},
+   "fact_dates": {}
+  },
+  {
+   "id": "ocdb_01J00000000000000000000109",
+   "name": "O\u2019Brien's Crossing",
+   "kind": "free_camp",
+   "group": "overnight",
+   "location": {
+    "lat": -37.5,
+    "lon": 144.4
+   },
+   "status": "open",
+   "updated": "2026-12-01T00:00:00Z",
+   "osm": null,
+   "rating": null,
+   "facts": {},
+   "fact_sources": {},
+   "fact_dates": {}
+  },
+  {
+   "id": "ocdb_01J00000000000000000000110",
+   "name": "River Bend",
+   "kind": "free_camp",
+   "group": "overnight",
+   "location": {
+    "lat": -35.0,
+    "lon": 147.0
+   },
+   "status": "open",
+   "updated": "2026-12-01T00:00:00Z",
+   "osm": null,
+   "rating": null,
+   "facts": {},
+   "fact_sources": {},
+   "fact_dates": {}
+  },
+  {
+   "id": "ocdb_01J00000000000000000000111",
+   "name": "River Bend",
+   "kind": "free_camp",
+   "group": "overnight",
+   "location": {
+    "lat": -20.0,
+    "lon": 147.0
+   },
+   "status": "open",
+   "updated": "2026-12-01T00:00:00Z",
+   "osm": null,
+   "rating": null,
+   "facts": {},
+   "fact_sources": {},
+   "fact_dates": {}
+  },
+  {
+   "id": "ocdb_01J00000000000000000000112",
+   "name": "\u5bcc\u58eb Camp-Ground No. 2 \ud83d\ude90",
+   "kind": "free_camp",
+   "group": "overnight",
+   "location": {
+    "lat": -34.0,
+    "lon": 150.0
+   },
+   "status": "open",
+   "updated": "2026-12-01T00:00:00Z",
+   "osm": null,
+   "rating": null,
+   "facts": {},
+   "fact_sources": {},
+   "fact_dates": {}
+  },
+  {
+   "id": "ocdb_01J00000000000000000000113",
+   "name": "Stra\u00dfe \uff21\uff22 \u2167",
+   "kind": "hilltop_hut",
+   "group": "overnight",
+   "location": {
+    "lat": -34.1,
+    "lon": 150.0
+   },
+   "status": "open",
+   "updated": "2026-12-01T00:00:00Z",
+   "osm": null,
+   "rating": null,
+   "facts": {},
+   "fact_sources": {},
+   "fact_dates": {}
+  }
+ ],
+ "cases": [
+  {
+   "text": "lake eppalock",
+   "ids": [
+    "ocdb_01J00000000000000000000101",
+    "ocdb_01J00000000000000000000102",
+    "ocdb_01J00000000000000000000103",
+    "ocdb_01J00000000000000000000104"
+   ]
+  },
+  {
+   "text": "  LAKE,  epp ",
+   "ids": [
+    "ocdb_01J00000000000000000000101",
+    "ocdb_01J00000000000000000000102",
+    "ocdb_01J00000000000000000000103",
+    "ocdb_01J00000000000000000000104"
+   ]
+  },
+  {
+   "text": "eppalock lake",
+   "ids": [
+    "ocdb_01J00000000000000000000103",
+    "ocdb_01J00000000000000000000101",
+    "ocdb_01J00000000000000000000102",
+    "ocdb_01J00000000000000000000104"
+   ]
+  },
+  {
+   "text": "eppalock heathcote",
+   "ids": [
+    "ocdb_01J00000000000000000000101",
+    "ocdb_01J00000000000000000000102"
+   ]
+  },
+  {
+   "text": "camp eppalock",
+   "ids": [
+    "ocdb_01J00000000000000000000103",
+    "ocdb_01J00000000000000000000104",
+    "ocdb_01J00000000000000000000101"
+   ]
+  },
+  {
+   "text": "lake eppalock",
+   "limit": 3,
+   "ids": [
+    "ocdb_01J00000000000000000000101",
+    "ocdb_01J00000000000000000000102",
+    "ocdb_01J00000000000000000000103"
+   ]
+  },
+  {
+   "text": "lake eppalock",
+   "groups": [
+    "utility"
+   ],
+   "ids": [
+    "ocdb_01J00000000000000000000102"
+   ]
+  },
+  {
+   "text": "lake eppalock",
+   "kinds": [
+    "campground"
+   ],
+   "ids": [
+    "ocdb_01J00000000000000000000101",
+    "ocdb_01J00000000000000000000104"
+   ]
+  },
+  {
+   "text": "lake eppalock",
+   "kinds": [
+    "campground",
+    "rest_area"
+   ],
+   "near": {
+    "lat": -36.8,
+    "lon": 144.6
+   },
+   "ids": [
+    "ocdb_01J00000000000000000000101",
+    "ocdb_01J00000000000000000000102",
+    "ocdb_01J00000000000000000000104"
+   ]
+  },
+  {
+   "text": "dump point broome",
+   "ids": [
+    "ocdb_01J00000000000000000000105"
+   ]
+  },
+  {
+   "text": "broome",
+   "ids": [
+    "ocdb_01J00000000000000000000106",
+    "ocdb_01J00000000000000000000105"
+   ]
+  },
+  {
+   "text": "broome wa",
+   "ids": [
+    "ocdb_01J00000000000000000000106",
+    "ocdb_01J00000000000000000000105"
+   ]
+  },
+  {
+   "text": "cable",
+   "ids": [
+    "ocdb_01J00000000000000000000106"
+   ]
+  },
+  {
+   "text": "mt buller",
+   "ids": [
+    "ocdb_01J00000000000000000000107",
+    "ocdb_01J00000000000000000000108"
+   ]
+  },
+  {
+   "text": "mount buller cafe",
+   "ids": [
+    "ocdb_01J00000000000000000000107"
+   ]
+  },
+  {
+   "text": "moun bul",
+   "ids": [
+    "ocdb_01J00000000000000000000107",
+    "ocdb_01J00000000000000000000108"
+   ]
+  },
+  {
+   "text": "O`Brien",
+   "ids": [
+    "ocdb_01J00000000000000000000109"
+   ]
+  },
+  {
+   "text": "o\u02bcbrien o\u00b4brien O\u2032BRIEN",
+   "ids": [
+    "ocdb_01J00000000000000000000109"
+   ]
+  },
+  {
+   "text": "obrien",
+   "ids": [
+    "ocdb_01J00000000000000000000109"
+   ]
+  },
+  {
+   "text": "o'briens crossing",
+   "ids": [
+    "ocdb_01J00000000000000000000109"
+   ]
+  },
+  {
+   "text": "river bend",
+   "ids": [
+    "ocdb_01J00000000000000000000110",
+    "ocdb_01J00000000000000000000111"
+   ]
+  },
+  {
+   "text": "river bend",
+   "near": {
+    "lat": -34,
+    "lon": 147
+   },
+   "ids": [
+    "ocdb_01J00000000000000000000110",
+    "ocdb_01J00000000000000000000111"
+   ]
+  },
+  {
+   "text": "river bend",
+   "near": {
+    "lat": -19,
+    "lon": 147
+   },
+   "ids": [
+    "ocdb_01J00000000000000000000111",
+    "ocdb_01J00000000000000000000110"
+   ]
+  },
+  {
+   "text": "\u5bcc",
+   "ids": [
+    "ocdb_01J00000000000000000000112"
+   ]
+  },
+  {
+   "text": "camp ground no 2",
+   "ids": [
+    "ocdb_01J00000000000000000000112"
+   ]
+  },
+  {
+   "text": "strasse ab viii",
+   "ids": []
+  },
+  {
+   "text": "ab viii",
+   "ids": [
+    "ocdb_01J00000000000000000000113"
+   ]
+  },
+  {
+   "text": "hilltop hut",
+   "ids": [
+    "ocdb_01J00000000000000000000113"
+   ]
+  },
+  {
+   "text": "ake",
+   "ids": []
+  },
+  {
+   "text": "lake nowhere",
+   "ids": []
+  },
+  {
+   "text": "",
+   "ids": []
+  },
+  {
+   "text": " -'!\ud83d\ude90 ",
+   "ids": []
+  },
+  {
+   "text": "river",
+   "limit": 0,
+   "ids": []
+  },
+  {
+   "text": "river",
+   "kinds": [],
+   "ids": []
+  },
+  {
+   "text": "river",
+   "groups": [],
+   "ids": []
+  },
+  {
+   "text": "river",
+   "kinds": [
+    "no_such_kind"
+   ],
+   "ids": []
+  }
+ ]
+}

@@ -2,6 +2,8 @@ export { openPlaces, OpenError, CHECK_INTERVAL_MS, DEFAULT_MANIFEST_URL } from "
 export type { BundledRelease, FetchLike, NearOptions, NearbyPlace, OpenOptions, Places, ReleaseInfo, UpdateFailure, UpdateResult } from "./places.js";
 export { ATTRIBUTION, ATTRIBUTION_LINKS, displayName, kindLabel } from "./display.js";
 export type { DisplayName } from "./display.js";
+export type { AlongOptions, Point, RoutePlace } from "./route.js";
+export type { FoundPlace, SearchOptions } from "./search.js";
 export { memoryStorage } from "./storage.js";
 export type { ReleaseStorage } from "./storage.js";
 export { SUPPORTED_FORMAT_VERSION } from "./release.js";

@@ -87,6 +87,8 @@ Every file is checked against the manifest's `bytes` and `sha256` before it is u
 | `get(id)` | The place with this id. A merged id leads to the place it was merged into. `undefined` when the id was removed. |
 | `resolveId(id)` | The id a stored id points at now (itself, or the place it was merged into), or `undefined`. Use it to move a saved favourite or note. |
 | `near(lat, lon, { radiusKm, kinds, groups, limit }?)` | Places within `radiusKm` (default 25) of a point, nearest first, as `{ place, distanceKm }`, at most `limit` (default 50). |
+| `search(text, { near, kinds, groups, limit }?)` | Places by name, best match first, as `{ place, distanceKm? }`, at most `limit` (default 20). See [Searching by name](#searching-by-name). |
+| `along(route, { withinKm, fromKm, kinds, groups, limit }?)` | Places near a route, in the order the route passes them, as `{ place, distanceKm, alongKm }`, at most `limit` (default 100). See [Places along a route](#places-along-a-route). |
 | `displayName(place)` | `{ text, from }`: the place's name (`from: "name"`), else its Label (`"label"`), else its kind's label (`"kind"`). |
 | `all()` | Every place. |
 | `size`, `dataVersion`, `info` | The open release: its `data_version`, format, release tag, when it was made and where the copy came from (`download`, `storage` or `bundled`). |
@@ -95,6 +97,31 @@ Every file is checked against the manifest's `bytes` and `sha256` before it is u
 About half of all places have no name. A place to stay without one may have a Label, a description such as "Campground by Black Bobs Creek". Show a Label as a description, never as the place's name, and never send it back in a report as a name.
 
 `displayName`, `kindLabel` and `KINDS` are also exported on their own. The `Place` and `Facts` types are generated from the release schema. Every fact is optional: a missing fact means not known, never no.
+
+### Searching by name
+
+```ts
+for (const { place, distanceKm } of places.search("lake epp", { near: { lat: -36.76, lon: 144.28 } })) {
+  console.log(places.displayName(place).text, distanceKm);
+}
+```
+
+- Every word must start a word of the place's name, Label, kind, suburb, nearest town or state, in any order: `dump point broome` works. Capitals, accents and punctuation do not matter, and "Mt" finds "Mount".
+- The whole name comes first, then names that start with the text, names with every word, Labels, and the rest. Within each, the nearest to `near` comes first; without it they are sorted by name.
+- The first search of each release reads the words of every place into memory, some 40 MB, which holds up the JavaScript thread for up to a second in Node and longer on a phone. So make it when a short wait does no harm, for example by calling `places.search("a", { limit: 1 })` as the search screen opens. Later searches take tens of milliseconds in Node.
+
+### Places along a route
+
+```ts
+const stops = places.along(route, { withinKm: 5, groups: ["overnight"], limit: 20 });
+const ahead = places.along(route, { withinKm: 5, groups: ["overnight"], limit: 20, fromKm: 140 }); // 140 km into the trip
+```
+
+- `route` is its points in travel order, as `{ lat, lon }`, such as a route service's decoded polyline. Between two points it is taken to run straight. One point is a route too.
+- `distanceKm` is how far the place is from the nearest point of the route, in a straight line, and `alongKm` how far along the route that point is. Each place is given once, at the point nearest to it.
+- `fromKm` leaves out the route before it, for how far the person has come. A place beside that point is then nearest to the point itself. To show more places, raise `limit` rather than `fromKm`.
+- A point that is not on the Earth, or a route with none, throws a `RangeError`.
+- The call takes longer the more points the route has and the wider `withinKm` is. In Node, 50,000 points take half a second within 5 km and 5 seconds within 100 km, or under a second with `groups: ["overnight"]`. A phone is slower.
 
 ### Storage
 
@@ -172,7 +199,7 @@ const places = await openPlaces({
 - **Conflicts.** expo-sqlite applies changesets by replacing a row that conflicts rather than stopping, so the package relies on the copy being exactly the release it says, and checks the release afterwards. Treat the database as read only.
 - **Native where Expo has it.** Downloads, the SHA-256 check (`File.digest`) and SQLite run natively. Expo has no native gunzip, so `gunzip` (fflate's streaming `Gunzip`) unpacks the database in JavaScript, 256 KB of compressed data at a time between native file reads, so the app keeps running while it works.
 - **Layouts.** The package reads database layout 3 (`SUPPORTED_LAYOUT_VERSIONS`), the layout releases use. A release of any other layout, or of a newer `format_version`, is answered `format_unsupported` and the last good copy stays open. `near` reads the `places (lat, lon)` index and finishes with the exact distance.
-- **Full-text search.** The package does not search names. The data repository's SQLite page has a recipe for building a full-text search index on the device: [Search on the device](https://github.com/opencampingdb/data/blob/main/docs/connecting/sqlite-and-changesets.md#search-on-the-device).
+- **Full-text search.** `search` keeps its words in memory and needs no index in the database. For a full-text search index on the device instead, the data repository's SQLite page has a recipe: [Search on the device](https://github.com/opencampingdb/data/blob/main/docs/connecting/sqlite-and-changesets.md#search-on-the-device).
 - `all()` reads and parses every place on its first call, which is slow on a phone. Use `near` and `get`.
 - The folder defaults to `opencampingdb-sqlite` in the document directory, which the system never clears but iOS backs up. Pass `directory: Paths.cache` to keep the database out of backups, at the cost of the system clearing it when space runs low (the next launch then copies the bundled database again). Open one `Places` per folder at a time: opening tidies away files another open left behind.
 
