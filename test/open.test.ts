@@ -245,7 +245,7 @@ describe("display names and attribution", () => {
 
   it("gives the attribution line and its links", async () => {
     const { places } = await openFixture();
-    assert.equal(places.attribution, "© OpenStreetMap contributors, Open Camping DB");
+    assert.equal(places.attribution, "© OpenStreetMap contributors, Open Camping DB. Addresses: G-NAF and suburb boundaries © Geoscape Australia");
     assert.equal(ATTRIBUTION, places.attribution);
     assert.deepEqual(ATTRIBUTION_LINKS, ["https://www.openstreetmap.org/copyright", "https://github.com/opencampingdb/data"]);
   });

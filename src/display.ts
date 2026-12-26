@@ -1,7 +1,7 @@
 import { KINDS, type Place } from "./generated.js";
 
 /** The line every screen that shows Open Camping DB data must show. */
-export const ATTRIBUTION = "© OpenStreetMap contributors, Open Camping DB";
+export const ATTRIBUTION = "© OpenStreetMap contributors, Open Camping DB. Addresses: G-NAF and suburb boundaries © Geoscape Australia";
 
 /** Where the attribution should link. */
 export const ATTRIBUTION_LINKS: readonly string[] = ["https://www.openstreetmap.org/copyright", "https://github.com/opencampingdb/data"];

@@ -1,5 +1,7 @@
 # @opencampingdb/places
 
+> **This package is now part of [`@opencampingdb/ocdb-js`](https://github.com/opencampingdb/ocdb-js#readme), as `@opencampingdb/ocdb-js/places`.** The calls are the same and only the import names change: see [Moving from the two packages](https://github.com/opencampingdb/ocdb-js/blob/main/docs/moving.md). This package keeps working, and 0.4.2 is its last planned version.
+
 Read [Open Camping DB](https://github.com/opencampingdb/data) releases in Node, browsers and React Native. The package downloads the latest release, checks it against the manifest's SHA-256, keeps a copy, updates it only when a new release is out, and answers the common questions a Connecting app (an app that reads Open Camping DB releases) asks: what is near this point, what is this place, what do I call it, and what attribution do I show.
 
 TypeScript types are included. The package has no runtime dependencies.
@@ -52,7 +54,7 @@ Releases are published on GitHub only, at `https://github.com/opencampingdb/data
 Every screen that shows Open Camping DB data, including a map, a list or a place page, must show this line where people can see it without looking for it, for example in the map corner or at the foot of a place page:
 
 ```
-© OpenStreetMap contributors, Open Camping DB
+© OpenStreetMap contributors, Open Camping DB. Addresses: G-NAF and suburb boundaries © Geoscape Australia
 ```
 
 `places.attribution` (or the `ATTRIBUTION` constant) gives the line, and `ATTRIBUTION_LINKS` the two pages it should link to. The data is under the ODbL 1.0. See [Attribution](https://github.com/opencampingdb/data/blob/main/docs/connecting/attribution.md) for where to show it and [Licences](https://github.com/opencampingdb/data/blob/main/docs/connecting/licence.md) for what the licence asks of an app.
