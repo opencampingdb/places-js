@@ -222,6 +222,63 @@ describe("the SQLite backend", { skip }, () => {
     assert.equal(places.dataVersion, dataVersion(1));
   });
 
+  it("stores a release that could not be stored on a later check, without another download", async () => {
+    const { server, folder } = await openFirst(3);
+    let full = true;
+    const host = nodeSqliteHost(folder, server.fetch, { failPointer: () => full });
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: host, update: false });
+    const databases = () => readdirSync(folder).filter((name) => name.endsWith(".db"));
+    publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));
+    assert.equal((await places.update()).stored, false);
+    publish(server, makeSqliteRelease({ n: 3 }));
+    assert.equal((await places.update()).stored, false);
+    // The file the pointer names and the open one: not release 2's, which nothing names.
+    assert.equal(databases().length, 2);
+    assert.equal((await places.update()).status, "up_to_date");
+    host.log.downloads.length = 0;
+    full = false;
+    assert.equal((await places.update()).status, "up_to_date");
+    assert.deepEqual(host.log.downloads, []);
+    assert.equal(databases().length, 1);
+    server.setOffline(true);
+    assert.equal((await reopen(folder, server, { update: false })).dataVersion, dataVersion(3));
+  });
+
+  it("stores a bundled copy that could not be named on a later check", async () => {
+    const { server, folder } = await openFirst(3);
+    const bundled = publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));
+    let full = true;
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { bundled, failPointer: () => full }), update: false });
+    assert.equal(places.dataVersion, dataVersion(2));
+    full = false;
+    assert.equal((await places.update()).status, "up_to_date");
+    server.setOffline(true);
+    assert.equal((await reopen(folder, server, { update: false })).dataVersion, dataVersion(2));
+  });
+
+  it("notes a check only when the manifest was fetched and the app did not stop it", async () => {
+    const { server, folder, host } = await openFirst(3);
+    const checked = () => (JSON.parse(readFileSync(join(folder, "last-check.json"), "utf8")) as { checked_at: number }).checked_at;
+    writeFileSync(join(folder, "last-check.json"), JSON.stringify({ checked_at: 0 }));
+    server.setOffline(true);
+    const places = await reopen(folder, server, { update: false });
+    assert.equal((await places.update()).reason, "network");
+    assert.equal(checked(), 0);
+    server.setOffline(false);
+    const stop = new AbortController();
+    const stopping: typeof server.fetch = async (url, init) => {
+      const res = await server.fetch(url, init);
+      stop.abort();
+      return res;
+    };
+    publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));
+    const stopped = await openPlaces({ fetch: stopping, manifestUrl: MANIFEST_URL, sqlite: host, update: false });
+    assert.equal((await stopped.update({ signal: stop.signal })).status, "failed");
+    assert.equal(checked(), 0);
+    assert.equal((await stopped.update()).status, "updated");
+    assert.notEqual(checked(), 0);
+  });
+
   it("tidies files a stopped run left behind", async () => {
     const { server, folder } = await openFirst(3);
     for (const name of ["ocdb-old.db", "ocdb-old.db-journal", "download-database.gz", "changeset-0.gz", "notes.txt"]) await writeFile(join(folder, name), "x");

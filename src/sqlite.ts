@@ -364,6 +364,24 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
     }
   }
 
+  // Whether the pointer to the open copy could not be written, and the file it then still
+  // names: the next check that finds the open copy the latest writes it again.
+  let unstored = false;
+  let replaced: string | null = null;
+
+  /** Names the open copy for the next launch when that failed before, on a full disk say. */
+  async function storeAgain(copy: Open) {
+    if (!unstored) return;
+    try {
+      await writePointer(copy.file, copy.release);
+    } catch {
+      return; // Still open; the next check tries again.
+    }
+    unstored = false;
+    if (replaced !== null) await removeQuietly(replaced);
+    replaced = null;
+  }
+
   async function removeQuietly(file: string) {
     try {
       await host.remove(file);
@@ -423,7 +441,9 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
         try {
           if (unopened === null) await writePointer(file, copy.release);
         } catch {
-          // Opened all the same; the next launch copies it again.
+          // Opened all the same; a later check names it, or the next launch copies it again.
+          unstored = true;
+          replaced = open?.file ?? null;
         }
         if (open) await open.conn.close().catch(() => {});
         open = copy;
@@ -542,8 +562,9 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
    * changesets when there is a path, else by the whole database. Never throws.
    */
   async function runUpdate(signal?: AbortSignal): Promise<UpdateResult> {
+    let fetched = false;
     try {
-      const result = await checkOnce(signal);
+      const result = await checkOnce(() => (fetched = true), signal);
       lastUpdate = result;
       // A stored file that did not open stays named until an update moves to a newer release:
       // a manifest that offers nothing newer than the open copy says nothing about that file,
@@ -554,11 +575,12 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
       }
       return result;
     } finally {
-      await markChecked(host);
+      // Not noted when the manifest could not be fetched, or the app stopped the check, so the next open checks again.
+      if (fetched && !signal?.aborted) await markChecked(host);
     }
   }
 
-  async function checkOnce(signal?: AbortSignal): Promise<UpdateResult> {
+  async function checkOnce(onManifest: () => void, signal?: AbortSignal): Promise<UpdateResult> {
     const dataVersion = () => current?.release.data_version ?? "";
     let manifestBytes: Uint8Array;
     try {
@@ -566,6 +588,7 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
     } catch (error) {
       return { status: "failed", dataVersion: dataVersion(), reason: "network", message: message(error) };
     }
+    onManifest();
     let m: DatabaseManifest;
     try {
       m = databaseManifest(decodeText(manifestBytes));
@@ -578,7 +601,10 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
     }
     if (!m.database) return { status: "failed", dataVersion: dataVersion(), reason: "manifest", message: "the manifest has no database" };
     if (!m.home) return { status: "failed", dataVersion: dataVersion(), reason: "manifest", message: "the manifest's database url is not https" };
-    if (current && m.manifest.data_version === current.release.data_version && m.layout === current.release.layout_version) return { status: "up_to_date", dataVersion: dataVersion() };
+    if (current && m.manifest.data_version === current.release.data_version && m.layout === current.release.layout_version) {
+      await storeAgain(current);
+      return { status: "up_to_date", dataVersion: dataVersion() };
+    }
     // An older release marked latest (a stale, replayed or re-pointed manifest) is never taken:
     // it would bring back what later releases changed or took out.
     if (current && isOlderRelease(m.manifest, current.release)) return { status: "older_release", dataVersion: dataVersion() };
@@ -645,9 +671,15 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
       }
       if (previous) {
         await previous.conn.close().catch(() => {});
-        // Kept when the pointer still names it, for the next launch.
-        if (storageError === undefined) await removeQuietly(previous.file);
+        // Kept when the pointer still names it, for the next launch: not when that one was not stored either.
+        if (storageError === undefined || unstored) await removeQuietly(previous.file);
+        else replaced = previous.file;
       }
+      if (storageError === undefined && replaced !== null) {
+        await removeQuietly(replaced);
+        replaced = null;
+      }
+      unstored = storageError !== undefined;
       await applyFailed.write(null);
       await databaseFailed.write(null);
       const why = [applyError === undefined ? null : `the changesets did not apply (${applyError}), so the whole database was downloaded`, storageError ?? null].filter((text) => text !== null);

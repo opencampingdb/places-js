@@ -267,6 +267,72 @@ describe("checking for an update", () => {
     assert.equal(again.dataVersion, dataVersion(1));
   });
 
+  it("stores a release that could not be stored on a later check, without another download", async () => {
+    const files = memoryStorage();
+    const keys = new Set<string>();
+    let full = false;
+    // The manifest is written last, so the data files of a release that is not stored are left behind.
+    const storage: ReleaseStorage = {
+      read: files.read,
+      write: async (key, bytes) => {
+        if (full && key === "manifest.json") throw new Error("disk full");
+        keys.add(key);
+        await files.write(key, bytes);
+      },
+      remove: async (key) => {
+        keys.delete(key);
+        await files.remove(key);
+      },
+    };
+    const { server, places } = await openRelease1(storage);
+    full = true;
+    server.publish(release2());
+    assert.equal((await places.update()).stored, false);
+    const third = server.publish(makeRelease({ n: 3, places: fixturePlaces().slice(1) }));
+    assert.equal((await places.update()).stored, false);
+    assert.equal((await places.update()).status, "up_to_date");
+    server.requests.length = 0;
+    full = false;
+    assert.equal((await places.update()).status, "up_to_date");
+    assert.deepEqual(server.requests, [MANIFEST_URL]);
+    const sha = (entry: unknown) => (entry as { sha256: string }).sha256;
+    assert.deepEqual([...keys].sort(), ["last-check.json", "manifest.json", `merged-${sha(third.manifest.merged)}.ndjson.gz`, `places-${sha(third.manifest.places)}.ndjson.gz`].sort());
+
+    server.setOffline(true);
+    const again = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage, update: false });
+    assert.equal(again.dataVersion, dataVersion(3));
+  });
+
+  it("checks on open when the last check is in the future, was stopped or could not reach the manifest", async () => {
+    const storage = memoryStorage();
+    const { server } = await openRelease1(storage);
+    const open = (update: boolean) => openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage, update });
+    const lastCheck = async () => JSON.parse(new TextDecoder().decode((await storage.read("last-check.json"))!)).checked_at as number;
+    const setChecked = (at: number) => storage.write("last-check.json", new TextEncoder().encode(JSON.stringify({ checked_at: at })));
+    await setChecked(Date.now() + 86_400_000);
+    server.requests.length = 0;
+    const due = await open(true);
+    assert.deepEqual(server.requests, [MANIFEST_URL]);
+    await due.update();
+
+    await setChecked(0);
+    const places = await open(false);
+    server.publish(release2());
+    const stop = new AbortController();
+    const stopping: typeof server.fetch = async (url, init) => {
+      const res = await server.fetch(url, init);
+      stop.abort();
+      return res;
+    };
+    const stopped = await openPlaces({ fetch: stopping, manifestUrl: MANIFEST_URL, storage, update: false });
+    await stopped.update({ signal: stop.signal });
+    assert.equal(await lastCheck(), 0);
+
+    server.setOffline(true);
+    assert.equal((await places.update()).reason, "network");
+    assert.equal(await lastCheck(), 0);
+  });
+
   it("opens the first download even when storage cannot write", async () => {
     const server = fakeServer();
     server.publish(makeRelease());
