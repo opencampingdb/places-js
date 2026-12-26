@@ -298,8 +298,13 @@ async function step<T>(reason: UpdateFailure, run: () => Promise<T>): Promise<T>
   } catch (error) {
     if (error instanceof Stop) throw error;
     if (error instanceof ReleaseError) throw new Stop(error.problem === "format" ? "manifest" : error.problem, error.message);
-    throw new Stop(reason, message(error));
+    throw new Stop(isDiskFull(error) ? "storage" : reason, message(error));
   }
+}
+
+/** Whether a host's error says the disk is full, in the words of Node, iOS, Android or SQLite. */
+function isDiskFull(error: unknown): boolean {
+  return /ENOSPC|no space left|not enough (?:free )?space|disk is full/i.test(message(error));
 }
 
 /** A downloaded database whose release row is of a format or layout this package does not read. */
@@ -652,6 +657,8 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
           try {
             await host.applyChangesets(file, chain);
           } catch (error) {
+            // A full disk says nothing about the changesets, and the whole database would need more room.
+            if (isDiskFull(error)) throw new Stop("storage", message(error));
             // An apply that fails once fails the same way again, so this manifest's whole
             // database is taken now and on later runs.
             applyError = message(error);
@@ -715,6 +722,8 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
 
   let current: Open | null = open;
   if (!current) {
+    // First, as what a stopped download left behind may be what fills the disk.
+    await tidy([]);
     const result = await runUpdate();
     if (result.status === "format_unsupported") throw new OpenError("format_unsupported", result.message ?? "the release is of a format this package does not read");
     if (result.status === "failed" || !current) {

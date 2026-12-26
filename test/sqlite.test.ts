@@ -346,6 +346,35 @@ describe("the SQLite backend", { skip }, () => {
     assert.deepEqual(left.filter((f) => f.startsWith("ocdb-") || f.startsWith("download-") || f.startsWith("changeset-")).length, 1);
   });
 
+  it("tidies before it downloads when there is no copy", async () => {
+    const folder = temporaryFolder();
+    const server = fakeServer();
+    for (const name of ["ocdb-left.db", "download-ocdb-left.db.gz"]) await writeFile(join(folder, name), "x");
+    await assert.rejects(openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch) }), { reason: "network" });
+    assert.deepEqual(readdirSync(folder), []);
+  });
+
+  it("answers a full disk as storage, and tries the changesets again", async () => {
+    const { server, folder, release } = await openFirst(3);
+    const next = publish(server, makeSqliteRelease({ n: 2, places: release2Places(), from: [release] }));
+    const host = nodeSqliteHost(folder, server.fetch);
+    const { gunzip, applyChangesets } = host;
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: host, update: false });
+    host.gunzip = async () => {
+      throw new Error("ENOSPC: no space left on device, write");
+    };
+    assert.equal((await places.update()).reason, "storage");
+    host.gunzip = gunzip;
+    host.applyChangesets = async () => {
+      throw new Error("database or disk is full");
+    };
+    assert.equal((await places.update()).reason, "storage");
+    host.applyChangesets = applyChangesets;
+    server.requests.length = 0;
+    assert.equal((await places.update()).status, "updated");
+    assert.deepEqual(server.requests, [MANIFEST_URL, next.changesetUrls[0]]);
+  });
+
   it("never moves back to an older release, and keeps a newer bundled copy", async () => {
     const server = fakeServer();
     const two = publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));
