@@ -268,31 +268,17 @@ describe("checking for an update", () => {
   });
 
   it("stores a release that could not be stored on a later check, without another download", async () => {
-    const files = memoryStorage();
-    const keys = new Set<string>();
-    let full = false;
-    // The manifest is written last, so the data files of a release that is not stored are left behind.
-    const storage: ReleaseStorage = {
-      read: files.read,
-      write: async (key, bytes) => {
-        if (full && key === "manifest.json") throw new Error("disk full");
-        keys.add(key);
-        await files.write(key, bytes);
-      },
-      remove: async (key) => {
-        keys.delete(key);
-        await files.remove(key);
-      },
-    };
+    const { storage, keys, fails } = faultyStorage();
     const { server, places } = await openRelease1(storage);
-    full = true;
+    // The manifest is written last, so the data files of a release that is not stored are left behind.
+    fails.write = (key) => key === "manifest.json";
     server.publish(release2());
     assert.equal((await places.update()).stored, false);
     const third = server.publish(makeRelease({ n: 3, places: fixturePlaces().slice(1) }));
     assert.equal((await places.update()).stored, false);
     assert.equal((await places.update()).status, "up_to_date");
     server.requests.length = 0;
-    full = false;
+    delete fails.write;
     assert.equal((await places.update()).status, "up_to_date");
     assert.deepEqual(server.requests, [MANIFEST_URL]);
     const sha = (entry: unknown) => (entry as { sha256: string }).sha256;
@@ -302,6 +288,67 @@ describe("checking for an update", () => {
     const again = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage, update: false });
     assert.equal(again.dataVersion, dataVersion(3));
   });
+
+  /** Storage whose reads, writes and removes can be made to fail, and the keys it holds. */
+  function faultyStorage() {
+    const files = memoryStorage();
+    const keys = new Set<string>();
+    const fails: { read?: (key: string) => boolean; write?: (key: string) => boolean; remove?: (key: string) => boolean } = {};
+    const storage: ReleaseStorage = {
+      read: async (key) => {
+        if (fails.read?.(key)) throw new Error("unreadable");
+        return files.read(key);
+      },
+      write: async (key, bytes) => {
+        if (fails.write?.(key)) throw new Error("disk full");
+        keys.add(key);
+        await files.write(key, bytes);
+      },
+      remove: async (key) => {
+        if (fails.remove?.(key)) throw new Error("busy");
+        keys.delete(key);
+        await files.remove(key);
+      },
+    };
+    return { storage, keys, fails };
+  }
+  const releaseN = (n: number) => ({ n, places: fixturePlaces().slice(n - 1) });
+
+  it("never removes the stored copy's files when its manifest cannot be read for a moment", async () => {
+    const { storage, fails } = faultyStorage();
+    const { server, places } = await openRelease1(storage);
+    fails.write = (key) => key === "manifest.json";
+    server.publish(makeRelease(releaseN(2))); // Its merged file is release 1's too.
+    assert.equal((await places.update()).stored, false);
+    fails.write = () => true;
+    fails.read = (key) => key === "manifest.json";
+    server.publish(makeRelease({ ...releaseN(3), merged: [] }));
+    assert.equal((await places.update()).stored, false);
+    delete fails.read;
+    server.setOffline(true);
+    assert.equal((await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage, update: false })).dataVersion, dataVersion(1));
+  });
+
+  for (const how of ["the app restarts", "a file could not be removed"]) {
+    it(`removes the files of releases that were never stored, even when ${how}`, async () => {
+      const { storage, keys, fails } = faultyStorage();
+      const opened = await openRelease1(storage);
+      const { server } = opened;
+      let places = opened.places;
+      fails.write = (key) => key === "manifest.json";
+      for (const n of [2, 3, 4]) {
+        server.publish(makeRelease(releaseN(n)));
+        assert.equal((await places.update()).stored, false);
+        if (how === "the app restarts") places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage, update: false });
+        else fails.remove = () => n === 2;
+      }
+      delete fails.write;
+      server.publish(makeRelease(releaseN(5)));
+      assert.equal((await places.update()).stored, true);
+      assert.equal([...keys].filter((key) => key.startsWith("places-")).length, 1);
+      assert.ok(!keys.has("leftovers.json"));
+    });
+  }
 
   it("checks on open when the last check is in the future, was stopped or could not reach the manifest", async () => {
     const storage = memoryStorage();

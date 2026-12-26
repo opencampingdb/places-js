@@ -65,15 +65,20 @@ export function createExpoStorage(fs: ExpoFileSystem, options: ExpoStorageOption
       if (!dir.exists) dir.create({ intermediates: true, idempotent: true });
       const target = file(checked(key));
       // A temporary name of its own for each write, so two writes never share one.
-      const temporary = file(`${key}.${Date.now()}-${++sequence}.tmp`);
+      const name = `${key}.${Date.now()}-${++sequence}.tmp`;
+      const temporary = file(name);
       try {
         temporary.create({ overwrite: true });
         await temporary.write(bytes);
         const staged = next(key);
+        // Left by a run stopped before the last step: the only copy, so it is put in place before its name is used again.
+        if (!target.exists && staged.exists) await next(key).move(file(key));
         await temporary.move(staged, { overwrite: true });
         await staged.move(target, { overwrite: true });
       } catch (error) {
-        if (temporary.exists) temporary.delete();
+        // A moved File names where it went, so `temporary` may now be the `.next` file, the only copy when the last step failed.
+        const left = file(name);
+        if (left.exists) left.delete();
         throw error;
       }
     },

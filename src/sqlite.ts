@@ -671,8 +671,9 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
       }
       if (previous) {
         await previous.conn.close().catch(() => {});
-        // Kept when the pointer still names it, for the next launch: not when that one was not stored either.
-        if (storageError === undefined || unstored) await removeQuietly(previous.file);
+        // Kept when the pointer still names it, for the next launch: not when that one was not stored
+        // either, unless the pointer names it all the same (its write took effect and then failed) or cannot be read.
+        if (storageError === undefined || (unstored && ![null, previous.file].includes(await pointer()))) await removeQuietly(previous.file);
         else replaced = previous.file;
       }
       if (storageError === undefined && replaced !== null) {

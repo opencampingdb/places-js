@@ -244,6 +244,26 @@ describe("the SQLite backend", { skip }, () => {
     assert.equal((await reopen(folder, server, { update: false })).dataVersion, dataVersion(3));
   });
 
+  it("keeps the file the pointer names when writing the pointer failed after it took effect", async () => {
+    const { server, folder } = await openFirst(3);
+    const host = nodeSqliteHost(folder, server.fetch);
+    const write = host.write;
+    let full = false;
+    host.write = async (key, bytes) => {
+      if (key !== "database.json") return write(key, bytes);
+      if (!full) await write(key, bytes);
+      throw new Error("the write failed");
+    };
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: host, update: false });
+    publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));
+    assert.equal((await places.update()).stored, false);
+    full = true;
+    publish(server, makeSqliteRelease({ n: 3 }));
+    assert.equal((await places.update()).stored, false);
+    server.setOffline(true);
+    assert.equal((await reopen(folder, server, { update: false })).dataVersion, dataVersion(2));
+  });
+
   it("stores a bundled copy that could not be named on a later check", async () => {
     const { server, folder } = await openFirst(3);
     const bundled = publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));
