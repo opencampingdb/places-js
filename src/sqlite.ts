@@ -15,6 +15,7 @@ import {
   type UpdateFailure,
   type UpdateResult,
 } from "./places.js";
+import { alongRoute } from "./route.js";
 import {
   ReleaseError,
   SUPPORTED_FORMAT_VERSION,
@@ -28,6 +29,7 @@ import {
   type Manifest,
   type ManifestFile,
 } from "./release.js";
+import { SearchIndex, canFind, type Searchable } from "./search.js";
 import type { ReleaseStorage } from "./storage.js";
 
 /** The database layouts (`layout_version`) this package reads. A release of any other layout is refused. */
@@ -259,6 +261,7 @@ interface Open {
   source: ReleaseInfo["source"];
   size?: number;
   all?: readonly Place[];
+  search?: SearchIndex;
 }
 
 /** The longitude and latitude boxes a circle fits in: two when it crosses longitude 180. */
@@ -280,7 +283,38 @@ export function boxes(lat: number, lon: number, radiusKm: number): Array<[south:
   return [[south, west, north, east]];
 }
 
-const LAT_LON_QUERY = `SELECT p.id, p.lat, p.lon FROM places p WHERE p.lat BETWEEN ? AND ? AND p.lon BETWEEN ? AND ?`;
+/** Each place in the boxes around a circle: every one in the circle, and some that are not. A place on longitude 180 can come twice. */
+function* locate(conn: SqliteConnection, lat: number, lon: number, radiusKm: number, kinds: Iterable<string> | null | undefined, groups: Iterable<string> | null | undefined) {
+  let sql = `SELECT id, lat, lon FROM places WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?`;
+  const wanted: string[] = [];
+  for (const [column, values] of [["kind", kinds], ['"group"', groups]] as const) {
+    if (!values) continue;
+    const list = [...values];
+    // With `+`, SQLite looks by position. It would otherwise read every place of the kind, which is quicker only for a wide circle.
+    sql += ` AND ${radiusKm < 300 ? "+" : ""}${column} IN (${list.map(() => "?").join(", ")})`;
+    wanted.push(...list);
+  }
+  for (const [south, west, north, east] of boxes(lat, lon, radiusKm)) {
+    for (const row of conn.all(sql, [south, north, west, east, ...wanted])) {
+      if (typeof row.lat === "number" && typeof row.lon === "number" && typeof row.id === "string") yield { id: row.id, location: { lat: row.lat, lon: row.lon } };
+    }
+  }
+}
+
+/** What every place is searched by. SQLite finds the few texts wanted in each record: parsing every record takes many times as long. */
+function* searchables(conn: SqliteConnection): Generator<Searchable> {
+  const sql = `SELECT id, kind, "group", lat, lon, name, json_extract(record, '$.label.text') AS label, json_extract(record, '$.facts.address.suburb') AS suburb,
+      json_extract(record, '$.facts.locality.name') AS town, json_extract(record, '$.facts.address.state') AS state
+    FROM places WHERE id > ? AND json_valid(record) ORDER BY id LIMIT 5000`;
+  for (let last = ""; ; ) {
+    // Some at a time, so the rows are not all in memory at once.
+    const rows = conn.all(sql, [last]) as unknown as Searchable[];
+    yield* rows;
+    const next = rows[rows.length - 1];
+    if (!next) return;
+    last = next.id;
+  }
+}
 
 class Stop extends Error {
   constructor(
@@ -740,6 +774,9 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
     return JSON.parse(record) as Place;
   }
 
+  /** A place whose id was just read from the same release. */
+  const read = (o: Open, id: string) => parse(o.conn.all("SELECT record FROM places WHERE id = ?", [id])[0]?.record);
+
   const places: Places = {
     get info() {
       const r = now().release;
@@ -784,24 +821,10 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
       const { radiusKm, limit, kinds, groups } = nearArgs(lat, lon, nearOptions);
       if (limit === 0 || kinds?.size === 0 || groups?.size === 0) return [];
       const o = now();
-      let filter = "";
-      const extra: SqlValue[] = [];
-      if (kinds) {
-        filter += ` AND p.kind IN (${[...kinds].map(() => "?").join(", ")})`;
-        extra.push(...kinds);
-      }
-      if (groups) {
-        filter += ` AND p."group" IN (${[...groups].map(() => "?").join(", ")})`;
-        extra.push(...groups);
-      }
       const found: Array<{ id: string; distanceKm: number }> = [];
-      for (const [south, west, north, east] of boxes(lat, lon, radiusKm)) {
-        const rows = o.conn.all(LAT_LON_QUERY + filter, [south, north, west, east, ...extra]);
-        for (const row of rows) {
-          if (typeof row.lat !== "number" || typeof row.lon !== "number" || typeof row.id !== "string") continue;
-          const d = distanceKm(lat, lon, row.lat, row.lon);
-          if (d <= radiusKm) found.push({ id: row.id, distanceKm: d });
-        }
+      for (const { id, location } of locate(o.conn, lat, lon, radiusKm, kinds, groups)) {
+        const d = distanceKm(lat, lon, location.lat, location.lon);
+        if (d <= radiusKm) found.push({ id, distanceKm: d });
       }
       // Sorted on ids and distances alone, so only the records of the places returned are read.
       found.sort((a, b) => a.distanceKm - b.distanceKm || (a.id < b.id ? -1 : 1));
@@ -812,10 +835,21 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
         // Two boxes never overlap, but a place on longitude 180 can be read from both.
         if (seen.has(hit.id)) continue;
         seen.add(hit.id);
-        const row = o.conn.all("SELECT record FROM places WHERE id = ?", [hit.id])[0];
-        if (row) out.push({ place: parse(row.record), distanceKm: hit.distanceKm });
+        out.push({ place: read(o, hit.id), distanceKm: hit.distanceKm });
       }
       return out;
+    },
+    along(route, alongOptions = {}) {
+      const o = now();
+      const { kinds, groups } = alongOptions;
+      const found = alongRoute(route, alongOptions, (centre, radiusKm) => locate(o.conn, centre.lat, centre.lon, radiusKm, kinds, groups));
+      return found.map(({ id, ...nearest }) => ({ place: read(o, id), ...nearest }));
+    },
+    search(text, searchOptions = {}) {
+      if (!canFind(searchOptions)) return [];
+      const o = now();
+      o.search ??= new SearchIndex(searchables(o.conn));
+      return o.search.search(text, searchOptions).map(({ id, ...rest }) => ({ place: read(o, id), ...rest }));
     },
     displayName(place) {
       return displayNameOf(place);

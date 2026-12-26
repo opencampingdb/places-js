@@ -20,6 +20,8 @@ import {
   type Readers,
   type ReleaseProblem,
 } from "./release.js";
+import { alongRoute, type AlongOptions, type Point, type RoutePlace } from "./route.js";
+import { SearchIndex, canFind, type FoundPlace, type SearchOptions, type Searchable } from "./search.js";
 import type { Sha256 } from "./sha256.js";
 import { openSqlitePlaces, type SqliteHost } from "./sqlite.js";
 import { memoryStorage, type ReleaseStorage } from "./storage.js";
@@ -193,6 +195,24 @@ export interface Places {
   resolveId(id: string): string | undefined;
   /** Places within `radiusKm` of a point, nearest first. */
   near(lat: number, lon: number, options?: NearOptions): NearbyPlace[];
+  /**
+   * Places near a route, in the order the route passes them. The route is
+   * its points in travel order, such as a route service's decoded polyline;
+   * between two points it is taken to run straight. A place is given once,
+   * at the point of the route nearest to it. One point is a route too. A
+   * route of tens of thousands of points takes a second or more.
+   */
+  along(route: readonly Point[], options?: AlongOptions): RoutePlace[];
+  /**
+   * Places by name, best match first. Every word of `text` must start a word
+   * of the place's name, Label, kind, suburb, nearest town or state, in any
+   * order: "lake epp", "dump point broome". Capitals, accents and
+   * punctuation do not matter, and "Mt" finds "Mount". A match on the name
+   * comes before the others, and one that starts with the text before that.
+   * The first search of each release reads the words of every place, which
+   * can take a few seconds on a phone. Later searches are quick.
+   */
+  search(text: string, options?: SearchOptions): FoundPlace[];
   /** The place's name, else its Label, else its kind's label. */
   displayName(place: Place): DisplayName;
   /** The result of the last finished check, including the download `openPlaces` waited for and the check it started, or null before one finishes. */
@@ -238,12 +258,19 @@ interface Open {
   source: ReleaseInfo["source"];
   byId: Map<string, Place>;
   grid: Grid;
+  search?: SearchIndex;
 }
 
 function index(release: LoadedRelease, source: ReleaseInfo["source"]): Open {
   const byId = new Map<string, Place>();
   for (const place of release.places) byId.set(place.id, place);
   return { release, source, byId, grid: new Grid(release.places) };
+}
+
+function* searchables(places: readonly Place[]): Generator<Searchable> {
+  for (const { id, kind, group, location, name, label, facts } of places) {
+    yield { id, kind, group, ...location, name, label: label?.text, suburb: facts?.address?.suburb, town: facts?.locality?.name, state: facts?.address?.state };
+  }
 }
 
 /** When the manifest was last fetched, from storage, or 0: also for a time still to come, noted before the clock was put right. */
@@ -667,6 +694,23 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
         if (d <= radiusKm) found.push({ place, distanceKm: d });
       }
       return nearest(found, limit);
+    },
+    along(route, alongOptions = {}) {
+      const { byId, grid } = current;
+      const kinds = alongOptions.kinds ? new Set<string>(alongOptions.kinds) : null;
+      const groups = alongOptions.groups ? new Set<string>(alongOptions.groups) : null;
+      function* locate(centre: Point, radiusKm: number) {
+        for (const place of grid.candidates(centre.lat, centre.lon, radiusKm)) {
+          if ((!kinds || kinds.has(place.kind)) && (!groups || groups.has(place.group))) yield place;
+        }
+      }
+      return alongRoute(route, alongOptions, locate).map(({ id, ...nearest }) => ({ place: byId.get(id)!, ...nearest }));
+    },
+    search(text, searchOptions = {}) {
+      if (!canFind(searchOptions)) return [];
+      const o = current;
+      o.search ??= new SearchIndex(searchables(o.release.places));
+      return o.search.search(text, searchOptions).map(({ id, ...rest }) => ({ place: o.byId.get(id)!, ...rest }));
     },
     displayName(place) {
       return displayNameOf(place);
