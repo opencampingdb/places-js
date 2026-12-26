@@ -382,6 +382,17 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
     replaced = null;
   }
 
+  /** Whether the pointer certainly does not name `file`: it was never written, or names another. */
+  async function isUnnamed(file: string): Promise<boolean> {
+    try {
+      if ((await host.read(POINTER_KEY)) === null) return true;
+    } catch {
+      return false;
+    }
+    const named = await pointer();
+    return named !== null && named !== file;
+  }
+
   async function removeQuietly(file: string) {
     try {
       await host.remove(file);
@@ -673,7 +684,7 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
         await previous.conn.close().catch(() => {});
         // Kept when the pointer still names it, for the next launch: not when that one was not stored
         // either, unless the pointer names it all the same (its write took effect and then failed) or cannot be read.
-        if (storageError === undefined || (unstored && ![null, previous.file].includes(await pointer()))) await removeQuietly(previous.file);
+        if (storageError === undefined || (unstored && (await isUnnamed(previous.file)))) await removeQuietly(previous.file);
         else replaced = previous.file;
       }
       if (storageError === undefined && replaced !== null) {

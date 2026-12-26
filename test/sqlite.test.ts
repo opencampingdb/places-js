@@ -264,6 +264,18 @@ describe("the SQLite backend", { skip }, () => {
     assert.equal((await reopen(folder, server, { update: false })).dataVersion, dataVersion(2));
   });
 
+  it("keeps only the open database while none can be named", async () => {
+    const server = fakeServer();
+    const folder = temporaryFolder();
+    publish(server, makeSqliteRelease());
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { failPointer: true }), update: false });
+    for (const n of [2, 3]) {
+      publish(server, makeSqliteRelease({ n }));
+      assert.equal((await places.update()).stored, false);
+    }
+    assert.equal(readdirSync(folder).filter((name) => name.endsWith(".db")).length, 1);
+  });
+
   it("stores a bundled copy that could not be named on a later check", async () => {
     const { server, folder } = await openFirst(3);
     const bundled = publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));

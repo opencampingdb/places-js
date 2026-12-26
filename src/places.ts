@@ -221,7 +221,7 @@ export class OpenError extends Error {
 
 const MANIFEST_KEY = "manifest.json";
 const CHECKED_KEY = "last-check.json";
-/** Data files written for a release that may never have been stored, so a later store removes them. */
+/** The data files a later store removes unless the stored manifest names them. */
 const LEFTOVERS_KEY = "leftovers.json";
 
 /** `openPlaces` checks for a newer release at most this often (one hour, as the data repository asks). `update()` always checks. */
@@ -419,6 +419,15 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
 
   const filesOf = (manifest: Manifest | null) => (manifest ? [placesKey(manifest), mergedKey(manifest)].filter((key) => key !== null) : []);
 
+  /** The files a stored manifest names: none when it is not one this package reads, as then its release does not open. */
+  function filesIn(manifest: Uint8Array): string[] {
+    try {
+      return filesOf(parseManifest(decodeText(manifest)));
+    } catch {
+      return [];
+    }
+  }
+
   /** The files an earlier run or check may have left behind, as `store` noted them. */
   async function readLeftovers(): Promise<string[]> {
     try {
@@ -444,7 +453,7 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
     return left;
   }
 
-  /** Notes files that no stored manifest names, so a later store removes them. */
+  /** Notes files for a later store to remove, unless the stored manifest names them then. */
   async function noteLeftovers(keys: readonly string[]) {
     try {
       if (keys.length > 0) await storage.write(LEFTOVERS_KEY, encodeText(JSON.stringify(keys)));
@@ -466,15 +475,18 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
     unstored = release;
     const wanted = filesOf(manifest);
     let leftovers = [...(await readLeftovers()), ...filesOf(before)];
-    // Unless the stored manifest can be read, nothing says which files are the last good copy's, so none go yet.
-    const readable = await storage.read(MANIFEST_KEY).then(
-      () => true,
-      () => false,
-    );
-    const previous = readable ? await storedManifest() : null;
-    const named = filesOf(previous);
-    if (readable) leftovers = await removeFiles(leftovers, [...wanted, ...named]);
-    await noteLeftovers([...new Set([...leftovers, ...wanted.filter((key) => !named.includes(key))])]);
+    // While the stored manifest cannot be read, nothing says which files are the last good copy's, so none go yet.
+    let named: string[] = [];
+    try {
+      const stored = await storage.read(MANIFEST_KEY);
+      named = stored ? filesIn(stored) : [];
+      leftovers = await removeFiles(leftovers, [...wanted, ...named]);
+    } catch {
+      // Noted all the same, for a later store.
+    }
+    // The stored copy's own files too, in case the run stops once the new manifest is written: only
+    // files the manifest does not name by then are removed.
+    await noteLeftovers([...new Set([...leftovers, ...wanted, ...named])]);
     await storage.write(placesKey(manifest), placesGz);
     const key = mergedKey(manifest);
     if (key && mergedGz) await storage.write(key, mergedGz);

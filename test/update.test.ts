@@ -321,12 +321,41 @@ describe("checking for an update", () => {
     server.publish(makeRelease(releaseN(2))); // Its merged file is release 1's too.
     assert.equal((await places.update()).stored, false);
     fails.write = () => true;
-    fails.read = (key) => key === "manifest.json";
-    server.publish(makeRelease({ ...releaseN(3), merged: [] }));
-    assert.equal((await places.update()).stored, false);
+    // The first read, the second, and so on: none may pass for there being no manifest.
+    for (const failing of [1, 2, 3]) {
+      let reads = 0;
+      fails.read = (key) => key === "manifest.json" && ++reads === failing;
+      server.publish(makeRelease({ ...releaseN(2 + failing), merged: [] }));
+      assert.equal((await places.update()).stored, false);
+    }
     delete fails.read;
     server.setOffline(true);
     assert.equal((await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage, update: false })).dataVersion, dataVersion(1));
+  });
+
+  it("removes the replaced release's files when the run stopped just after the new manifest was written", async () => {
+    const { storage, keys } = faultyStorage();
+    const { server } = await openRelease1(storage);
+    // From the manifest's write on nothing more happens, as when the app is stopped there.
+    let stopped = () => {};
+    const manifestWritten = new Promise<void>((resolve) => (stopped = resolve));
+    const mortal: ReleaseStorage = {
+      ...storage,
+      write: async (key, bytes) => {
+        await storage.write(key, bytes);
+        if (key !== "manifest.json") return;
+        stopped();
+        await new Promise(() => {});
+      },
+    };
+    server.publish(makeRelease(releaseN(2)));
+    void (await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage: mortal, update: false })).update();
+    await manifestWritten;
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage, update: false });
+    assert.equal(places.dataVersion, dataVersion(2));
+    server.publish(makeRelease(releaseN(3)));
+    assert.equal((await places.update()).stored, true);
+    assert.equal([...keys].filter((key) => key.startsWith("places-")).length, 1);
   });
 
   for (const how of ["the app restarts", "a file could not be removed"]) {
