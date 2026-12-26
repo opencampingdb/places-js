@@ -11,7 +11,7 @@ import { MANIFEST_URL, fakeServer, makeRelease } from "./helpers.js";
  * overwrite, and `move` throws when the target exists unless told to
  * overwrite.
  */
-function fakeExpo() {
+function fakeExpo(fault: { rename?: (to: string) => boolean } = {}) {
   const files = new Map<string, Uint8Array>();
   const dirs = new Set<string>(["file:///document"]);
   const uri = (parts: Array<string | { uri: string }>) => parts.map((p) => (typeof p === "string" ? p : p.uri)).join("/");
@@ -57,6 +57,8 @@ function fakeExpo() {
       if (files.has(destination.uri) && !options.overwrite) throw new Error("destination exists");
       const b = files.get(this.uri);
       if (!b) throw new Error("no such file");
+      files.delete(destination.uri); // As Expo does, before it renames.
+      if (fault.rename?.(destination.uri)) throw new Error("rename failed");
       files.set(destination.uri, b);
       files.delete(this.uri);
       this.uri = destination.uri;
@@ -76,14 +78,14 @@ describe("Expo storage", () => {
     server.publish(makeRelease());
     await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage: createExpoStorage(fs) });
     const stored = [...files.keys()].sort();
-    assert.equal(stored.length, 4); // the manifest, two data files and the time of the last check
+    assert.equal(stored.length, 5); // the manifest, two data files, the list of them and the time of the last check
     assert.ok(stored.every((uri) => uri.startsWith("file:///document/opencampingdb/") && !uri.endsWith(".tmp")));
 
     server.publish(makeRelease({ n: 2, places: [] }));
     const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage: createExpoStorage(fs) });
     assert.equal((await places.update()).status, "updated");
     assert.equal(places.size, 0);
-    assert.equal([...files.keys()].length, 4);
+    assert.equal([...files.keys()].length, 5);
 
     server.setOffline(true);
     const reopened = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, storage: createExpoStorage(fs) });
@@ -128,5 +130,24 @@ describe("Expo storage", () => {
     assert.deepEqual(await storage.read("manifest.json"), new Uint8Array([1, 2]));
     await storage.remove("manifest.json");
     assert.equal(await storage.read("manifest.json"), null);
+  });
+
+  it("keeps a copy when a rename fails, and when one fails after a run stopped half way", async () => {
+    const fault: { rename?: (to: string) => boolean } = {};
+    const { fs, files } = fakeExpo(fault);
+    const storage = createExpoStorage(fs);
+    await storage.write("manifest.json", new Uint8Array([1]));
+    fault.rename = (to) => to.endsWith("/manifest.json");
+    await assert.rejects(storage.write("manifest.json", new Uint8Array([2])), /rename failed/);
+    assert.deepEqual(await storage.read("manifest.json"), new Uint8Array([2]));
+    await assert.rejects(storage.write("manifest.json", new Uint8Array([3])), /rename failed/);
+    assert.deepEqual(await storage.read("manifest.json"), new Uint8Array([2]));
+    fault.rename = (to) => to.endsWith(".next");
+    await assert.rejects(storage.write("manifest.json", new Uint8Array([3])), /rename failed/);
+    assert.deepEqual(await storage.read("manifest.json"), new Uint8Array([2]));
+    delete fault.rename;
+    await storage.write("manifest.json", new Uint8Array([4]));
+    assert.deepEqual(await storage.read("manifest.json"), new Uint8Array([4]));
+    assert.equal(files.size, 1);
   });
 });

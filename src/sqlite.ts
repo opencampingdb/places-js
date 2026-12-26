@@ -298,8 +298,13 @@ async function step<T>(reason: UpdateFailure, run: () => Promise<T>): Promise<T>
   } catch (error) {
     if (error instanceof Stop) throw error;
     if (error instanceof ReleaseError) throw new Stop(error.problem === "format" ? "manifest" : error.problem, error.message);
-    throw new Stop(reason, message(error));
+    throw new Stop(isDiskFull(error) ? "storage" : reason, message(error));
   }
+}
+
+/** Whether a host's error says the disk is full, in the words of Node, iOS, Android or SQLite. */
+function isDiskFull(error: unknown): boolean {
+  return /ENOSPC|no space left|not enough (?:free )?space|disk is full/i.test(message(error));
 }
 
 /** A downloaded database whose release row is of a format or layout this package does not read. */
@@ -337,11 +342,15 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
     }
   }
 
-  async function pointer(): Promise<string | null> {
+  /** What the pointer names, or null when it names nothing. Throws when it is there but cannot be read, tried twice. */
+  async function readPointer(): Promise<{ file: string; release: { data_version: string; generated: string | null } | null } | null> {
+    const bytes = await host.read(POINTER_KEY).catch(() => host.read(POINTER_KEY));
+    if (!bytes) return null;
     try {
-      const bytes = await host.read(POINTER_KEY);
-      const file = bytes ? (JSON.parse(decodeText(bytes)) as { file?: unknown }).file : undefined;
-      return typeof file === "string" && isDatabaseFile(file) ? file : null;
+      const value = JSON.parse(decodeText(bytes)) as { file?: unknown; data_version?: unknown; generated?: unknown };
+      if (typeof value.file !== "string" || !isDatabaseFile(value.file)) return null;
+      const release = typeof value.data_version === "string" ? { data_version: value.data_version, generated: typeof value.generated === "string" ? value.generated : null } : null;
+      return { file: value.file, release };
     } catch {
       return null;
     }
@@ -352,17 +361,33 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
   const writePointer = (file: string, release: ReleaseRow) =>
     host.write(POINTER_KEY, encodeText(JSON.stringify({ file, data_version: release.data_version, generated: release.generated })));
 
-  /** The release the pointer says its file holds, when it says. */
-  async function pointerRelease(): Promise<{ data_version: string; generated: string | null } | null> {
+  // Whether the pointer to the open copy could not be written, and the file it then still
+  // names: the next check that finds the open copy the latest writes it again.
+  let unstored = false;
+  let replaced: string | null = null;
+  // Whether the pointer could not be read when opening, so a stored copy may be there unseen.
+  let unread = false;
+
+  /** Names the open copy for the next launch when that failed before, on a full disk say. */
+  async function storeAgain(copy: Open) {
+    if (!unstored) return;
     try {
-      const bytes = await host.read(POINTER_KEY);
-      const value = bytes ? (JSON.parse(decodeText(bytes)) as { data_version?: unknown; generated?: unknown }) : null;
-      if (!value || typeof value.data_version !== "string") return null;
-      return { data_version: value.data_version, generated: typeof value.generated === "string" ? value.generated : null };
+      await writePointer(copy.file, copy.release);
     } catch {
-      return null;
+      return; // Still open; the next check tries again.
     }
+    unstored = false;
+    unread = false;
+    if (replaced !== null) await removeQuietly(replaced);
+    replaced = null;
   }
+
+  /** Whether the pointer certainly does not name `file`. */
+  const isUnnamed = (file: string) =>
+    readPointer().then(
+      (named) => named?.file !== file,
+      () => false,
+    );
 
   async function removeQuietly(file: string) {
     try {
@@ -372,36 +397,42 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
     }
   }
 
-  /** Removes every file of ours but those named in `keep` and the one the pointer names. */
+  /** Removes every file of ours but those named in `keep` and the one the pointer names: none while that cannot be read. */
   async function tidy(keep: readonly string[]) {
     let names: string[];
+    let named: string | undefined;
     try {
+      named = (await readPointer())?.file;
       names = await host.list();
     } catch {
       return;
     }
-    const named = await pointer();
-    const kept = named === null ? keep : [...keep, named];
+    const kept = named === undefined ? keep : [...keep, named];
     for (const name of names) if (isOwnFile(name) && !kept.some((file) => name === file || name.startsWith(`${file}-`))) await removeQuietly(name);
   }
 
   // The stored copy, then the bundled one when it is newer.
   let open: Open | null = null;
-  const storedFile = await pointer();
+  // A pointer that cannot be read is not the same as none: a phone not yet unlocked after a
+  // restart, say, cannot read it for now. The stored file it names then stays, and stays named.
+  const stored = await readPointer().catch(() => {
+    unread = true;
+    return null;
+  });
   // A stored database that is there but did not open, twice, for a reason that may pass (it
   // is locked, say): it may be newer than the bundled copy, so it stays, and stays named, for
   // the next launch to try again. One of a format this package does not read, or that is not a
   // readable database at all, is let go, so the bundled copy is named and the file tidied away.
   let unopened: string | null = null;
   let unopenedRelease: { data_version: string; generated: string | null } | null = null;
-  if (storedFile) {
+  if (stored) {
     try {
-      open = await openFile(storedFile, "storage");
+      open = await openFile(stored.file, "storage");
     } catch (error) {
       const refused = error instanceof ReleaseError && error.problem === "format";
-      if (!refused && !isBroken(error) && (await host.list().catch(() => [] as string[])).includes(storedFile)) {
-        unopened = storedFile;
-        unopenedRelease = await pointerRelease();
+      if (!refused && !isBroken(error) && (await host.list().catch(() => [] as string[])).includes(stored.file)) {
+        unopened = stored.file;
+        unopenedRelease = stored.release;
       }
     }
   }
@@ -421,9 +452,11 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
           throw new ReleaseError("parse", "the bundled database could not be read");
         }
         try {
-          if (unopened === null) await writePointer(file, copy.release);
+          if (unopened === null && !unread) await writePointer(file, copy.release);
         } catch {
-          // Opened all the same; the next launch copies it again.
+          // Opened all the same; a later check names it, or the next launch copies it again.
+          unstored = true;
+          replaced = open?.file ?? null;
         }
         if (open) await open.conn.close().catch(() => {});
         open = copy;
@@ -542,8 +575,9 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
    * changesets when there is a path, else by the whole database. Never throws.
    */
   async function runUpdate(signal?: AbortSignal): Promise<UpdateResult> {
+    let fetched = false;
     try {
-      const result = await checkOnce(signal);
+      const result = await checkOnce(() => (fetched = true), signal);
       lastUpdate = result;
       // A stored file that did not open stays named until an update moves to a newer release:
       // a manifest that offers nothing newer than the open copy says nothing about that file,
@@ -554,11 +588,12 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
       }
       return result;
     } finally {
-      await markChecked(host);
+      // Not noted when the manifest could not be fetched, or the app stopped the check, so the next open checks again.
+      if (fetched && !signal?.aborted) await markChecked(host);
     }
   }
 
-  async function checkOnce(signal?: AbortSignal): Promise<UpdateResult> {
+  async function checkOnce(onManifest: () => void, signal?: AbortSignal): Promise<UpdateResult> {
     const dataVersion = () => current?.release.data_version ?? "";
     let manifestBytes: Uint8Array;
     try {
@@ -566,6 +601,7 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
     } catch (error) {
       return { status: "failed", dataVersion: dataVersion(), reason: "network", message: message(error) };
     }
+    onManifest();
     let m: DatabaseManifest;
     try {
       m = databaseManifest(decodeText(manifestBytes));
@@ -578,7 +614,19 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
     }
     if (!m.database) return { status: "failed", dataVersion: dataVersion(), reason: "manifest", message: "the manifest has no database" };
     if (!m.home) return { status: "failed", dataVersion: dataVersion(), reason: "manifest", message: "the manifest's database url is not https" };
-    if (current && m.manifest.data_version === current.release.data_version && m.layout === current.release.layout_version) return { status: "up_to_date", dataVersion: dataVersion() };
+    if (unread) {
+      // It may be readable by now, and what it names was passed over: treated as a stored file that did not open.
+      const named = await readPointer().catch(() => undefined);
+      if (named !== undefined) {
+        unread = false;
+        unopened = named?.file ?? null;
+        unopenedRelease = named?.release ?? null;
+      }
+    }
+    if (current && m.manifest.data_version === current.release.data_version && m.layout === current.release.layout_version) {
+      await storeAgain(current);
+      return { status: "up_to_date", dataVersion: dataVersion() };
+    }
     // An older release marked latest (a stale, replayed or re-pointed manifest) is never taken:
     // it would bring back what later releases changed or took out.
     if (current && isOlderRelease(m.manifest, current.release)) return { status: "older_release", dataVersion: dataVersion() };
@@ -609,6 +657,8 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
           try {
             await host.applyChangesets(file, chain);
           } catch (error) {
+            // A full disk says nothing about the changesets, and the whole database would need more room.
+            if (isDiskFull(error)) throw new Stop("storage", message(error));
             // An apply that fails once fails the same way again, so this manifest's whole
             // database is taken now and on later runs.
             applyError = message(error);
@@ -640,14 +690,22 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
       let storageError: string | undefined;
       try {
         await writePointer(next.file, next.release);
+        unread = false;
       } catch (error) {
         storageError = message(error);
       }
       if (previous) {
         await previous.conn.close().catch(() => {});
-        // Kept when the pointer still names it, for the next launch.
-        if (storageError === undefined) await removeQuietly(previous.file);
+        // Kept when the pointer still names it, for the next launch: not when that one was not stored
+        // either, unless the pointer names it all the same (its write took effect and then failed) or cannot be read.
+        if (storageError === undefined || (unstored && (await isUnnamed(previous.file)))) await removeQuietly(previous.file);
+        else replaced = previous.file;
       }
+      if (storageError === undefined && replaced !== null) {
+        await removeQuietly(replaced);
+        replaced = null;
+      }
+      unstored = storageError !== undefined;
       await applyFailed.write(null);
       await databaseFailed.write(null);
       const why = [applyError === undefined ? null : `the changesets did not apply (${applyError}), so the whole database was downloaded`, storageError ?? null].filter((text) => text !== null);
@@ -664,6 +722,8 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
 
   let current: Open | null = open;
   if (!current) {
+    // First, as what a stopped download left behind may be what fills the disk.
+    await tidy([]);
     const result = await runUpdate();
     if (result.status === "format_unsupported") throw new OpenError("format_unsupported", result.message ?? "the release is of a format this package does not read");
     if (result.status === "failed" || !current) {

@@ -222,6 +222,121 @@ describe("the SQLite backend", { skip }, () => {
     assert.equal(places.dataVersion, dataVersion(1));
   });
 
+  it("stores a release that could not be stored on a later check, without another download", async () => {
+    const { server, folder } = await openFirst(3);
+    let full = true;
+    const host = nodeSqliteHost(folder, server.fetch, { failPointer: () => full });
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: host, update: false });
+    const databases = () => readdirSync(folder).filter((name) => name.endsWith(".db"));
+    publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));
+    assert.equal((await places.update()).stored, false);
+    publish(server, makeSqliteRelease({ n: 3 }));
+    assert.equal((await places.update()).stored, false);
+    // The file the pointer names and the open one: not release 2's, which nothing names.
+    assert.equal(databases().length, 2);
+    assert.equal((await places.update()).status, "up_to_date");
+    host.log.downloads.length = 0;
+    full = false;
+    assert.equal((await places.update()).status, "up_to_date");
+    assert.deepEqual(host.log.downloads, []);
+    assert.equal(databases().length, 1);
+    server.setOffline(true);
+    assert.equal((await reopen(folder, server, { update: false })).dataVersion, dataVersion(3));
+  });
+
+  it("keeps the file the pointer names when writing the pointer failed after it took effect", async () => {
+    const { server, folder } = await openFirst(3);
+    const host = nodeSqliteHost(folder, server.fetch);
+    const write = host.write;
+    let full = false;
+    host.write = async (key, bytes) => {
+      if (key !== "database.json") return write(key, bytes);
+      if (!full) await write(key, bytes);
+      throw new Error("the write failed");
+    };
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: host, update: false });
+    publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));
+    assert.equal((await places.update()).stored, false);
+    full = true;
+    publish(server, makeSqliteRelease({ n: 3 }));
+    assert.equal((await places.update()).stored, false);
+    server.setOffline(true);
+    assert.equal((await reopen(folder, server, { update: false })).dataVersion, dataVersion(2));
+  });
+
+  for (const writes of [true, false]) {
+    it(`keeps a stored release whose pointer cannot be read for now, when it ${writes ? "can" : "cannot"} be written`, async () => {
+      const server = fakeServer();
+      const folder = temporaryFolder();
+      const bundled = makeSqliteRelease();
+      publish(server, makeSqliteRelease({ n: 3 }));
+      await reopen(folder, server, { update: false });
+      const host = nodeSqliteHost(folder, server.fetch, { bundled, failPointer: !writes });
+      const read = host.read;
+      let locked = true;
+      host.read = async (key) => {
+        if (locked && key === "database.json") throw new Error("not permitted");
+        return read(key);
+      };
+      const open = (sqlite: typeof host) => openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite, update: false });
+      const places = await open(host);
+      assert.equal(places.dataVersion, dataVersion(1));
+      // Readable again: a stale manifest does not take the stored release's place either.
+      locked = false;
+      publish(server, makeSqliteRelease({ n: 2 }));
+      assert.equal((await places.update()).status, "older_release");
+      server.setOffline(true);
+      assert.equal((await open(nodeSqliteHost(folder, server.fetch, { bundled }))).dataVersion, dataVersion(3));
+    });
+  }
+
+  it("keeps only the open database while none can be named", async () => {
+    const server = fakeServer();
+    const folder = temporaryFolder();
+    publish(server, makeSqliteRelease());
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { failPointer: true }), update: false });
+    for (const n of [2, 3]) {
+      publish(server, makeSqliteRelease({ n }));
+      assert.equal((await places.update()).stored, false);
+    }
+    assert.equal(readdirSync(folder).filter((name) => name.endsWith(".db")).length, 1);
+  });
+
+  it("stores a bundled copy that could not be named on a later check", async () => {
+    const { server, folder } = await openFirst(3);
+    const bundled = publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));
+    let full = true;
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch, { bundled, failPointer: () => full }), update: false });
+    assert.equal(places.dataVersion, dataVersion(2));
+    full = false;
+    assert.equal((await places.update()).status, "up_to_date");
+    server.setOffline(true);
+    assert.equal((await reopen(folder, server, { update: false })).dataVersion, dataVersion(2));
+  });
+
+  it("notes a check only when the manifest was fetched and the app did not stop it", async () => {
+    const { server, folder, host } = await openFirst(3);
+    const checked = () => (JSON.parse(readFileSync(join(folder, "last-check.json"), "utf8")) as { checked_at: number }).checked_at;
+    writeFileSync(join(folder, "last-check.json"), JSON.stringify({ checked_at: 0 }));
+    server.setOffline(true);
+    const places = await reopen(folder, server, { update: false });
+    assert.equal((await places.update()).reason, "network");
+    assert.equal(checked(), 0);
+    server.setOffline(false);
+    const stop = new AbortController();
+    const stopping: typeof server.fetch = async (url, init) => {
+      const res = await server.fetch(url, init);
+      stop.abort();
+      return res;
+    };
+    publish(server, makeSqliteRelease({ n: 2, places: release2Places() }));
+    const stopped = await openPlaces({ fetch: stopping, manifestUrl: MANIFEST_URL, sqlite: host, update: false });
+    assert.equal((await stopped.update({ signal: stop.signal })).status, "failed");
+    assert.equal(checked(), 0);
+    assert.equal((await stopped.update()).status, "updated");
+    assert.notEqual(checked(), 0);
+  });
+
   it("tidies files a stopped run left behind", async () => {
     const { server, folder } = await openFirst(3);
     for (const name of ["ocdb-old.db", "ocdb-old.db-journal", "download-database.gz", "changeset-0.gz", "notes.txt"]) await writeFile(join(folder, name), "x");
@@ -229,6 +344,35 @@ describe("the SQLite backend", { skip }, () => {
     const left = readdirSync(folder).sort();
     assert.ok(left.includes("notes.txt"));
     assert.deepEqual(left.filter((f) => f.startsWith("ocdb-") || f.startsWith("download-") || f.startsWith("changeset-")).length, 1);
+  });
+
+  it("tidies before it downloads when there is no copy", async () => {
+    const folder = temporaryFolder();
+    const server = fakeServer();
+    for (const name of ["ocdb-left.db", "download-ocdb-left.db.gz"]) await writeFile(join(folder, name), "x");
+    await assert.rejects(openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch) }), { reason: "network" });
+    assert.deepEqual(readdirSync(folder), []);
+  });
+
+  it("answers a full disk as storage, and tries the changesets again", async () => {
+    const { server, folder, release } = await openFirst(3);
+    const next = publish(server, makeSqliteRelease({ n: 2, places: release2Places(), from: [release] }));
+    const host = nodeSqliteHost(folder, server.fetch);
+    const { gunzip, applyChangesets } = host;
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: host, update: false });
+    host.gunzip = async () => {
+      throw new Error("ENOSPC: no space left on device, write");
+    };
+    assert.equal((await places.update()).reason, "storage");
+    host.gunzip = gunzip;
+    host.applyChangesets = async () => {
+      throw new Error("database or disk is full");
+    };
+    assert.equal((await places.update()).reason, "storage");
+    host.applyChangesets = applyChangesets;
+    server.requests.length = 0;
+    assert.equal((await places.update()).status, "updated");
+    assert.deepEqual(server.requests, [MANIFEST_URL, next.changesetUrls[0]]);
   });
 
   it("never moves back to an older release, and keeps a newer bundled copy", async () => {

@@ -121,7 +121,8 @@ export interface UpdateResult {
   /**
    * Set when `status` is `updated`: false when the new release is open but
    * could not be stored (a full disk, say), so the next run starts from the
-   * older copy again. `message` says why.
+   * older copy again, unless a later check in this run finds it still the
+   * latest and can store it. `message` says why.
    */
   stored?: boolean;
   /**
@@ -220,6 +221,8 @@ export class OpenError extends Error {
 
 const MANIFEST_KEY = "manifest.json";
 const CHECKED_KEY = "last-check.json";
+/** The data files written so far: a store removes those the stored manifest does not name. */
+const FILES_KEY = "files.json";
 
 /** `openPlaces` checks for a newer release at most this often (one hour, as the data repository asks). `update()` always checks. */
 export const CHECK_INTERVAL_MS = 60 * 60 * 1000;
@@ -243,12 +246,12 @@ function index(release: LoadedRelease, source: ReleaseInfo["source"]): Open {
   return { release, source, byId, grid: new Grid(release.places) };
 }
 
-/** When the manifest was last fetched, from storage, or 0. */
+/** When the manifest was last fetched, from storage, or 0: also for a time still to come, noted before the clock was put right. */
 export async function readLastChecked(storage: ReleaseStorage): Promise<number> {
   try {
     const bytes = await storage.read(CHECKED_KEY);
     const value = bytes ? (JSON.parse(decodeText(bytes)) as { checked_at?: unknown }).checked_at : undefined;
-    return typeof value === "number" && Number.isFinite(value) ? value : 0;
+    return typeof value === "number" && value <= Date.now() ? value : 0;
   } catch {
     return 0;
   }
@@ -410,25 +413,83 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
     return { release, placesGz, mergedGz };
   }
 
-  /** Stores a checked release: data files first, the manifest last, then the old files go. */
-  async function store(manifest: Manifest, manifestBytes: Uint8Array, placesGz: Uint8Array, mergedGz: Uint8Array | null) {
-    const previous = await storedManifest();
+  /** A release that is open but could not be stored, with its files, so a later check can store it without another download. */
+  type Unstored = { manifest: Manifest; manifestBytes: Uint8Array; placesGz: Uint8Array; mergedGz: Uint8Array | null };
+  let unstored: Unstored | null = null;
+
+  const filesOf = (manifest: Manifest | null) => (manifest ? [placesKey(manifest), mergedKey(manifest)].filter((key) => key !== null) : []);
+
+  /** The files a stored manifest names: none when it is not one this package reads, as then its release does not open. */
+  function filesIn(manifest: Uint8Array): string[] {
+    try {
+      return filesOf(parseManifest(decodeText(manifest)));
+    } catch {
+      return [];
+    }
+  }
+
+  /** The data files earlier stores wrote, in this run or another. */
+  async function readWritten(): Promise<string[]> {
+    try {
+      const bytes = await storage.read(FILES_KEY);
+      const value: unknown = bytes ? JSON.parse(decodeText(bytes)) : [];
+      return Array.isArray(value) ? value.filter((key): key is string => typeof key === "string" && /^(places|merged)-[0-9a-f]{64}\.ndjson\.gz$/.test(key)) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** Removes the files not in `keep`, answering those that could not be removed. */
+  async function removeFiles(keys: Iterable<string>, keep: readonly string[]): Promise<string[]> {
+    const left: string[] = [];
+    for (const key of new Set(keys)) {
+      if (keep.includes(key)) continue;
+      try {
+        await storage.remove(key);
+      } catch {
+        left.push(key); // It takes space but does no harm; the next store tries again.
+      }
+    }
+    return left;
+  }
+
+  /** Notes the data files there are, for a later store. */
+  async function noteWritten(keys: readonly string[]) {
+    try {
+      await storage.write(FILES_KEY, encodeText(JSON.stringify([...new Set(keys)])));
+    } catch {
+      // At worst a file is left behind.
+    }
+  }
+
+  /**
+   * Stores a checked release: data files first, the manifest last, then the
+   * old files go. Kept as `unstored` when that fails. Files are noted before
+   * they are written, so a later store, in this run or another, removes those
+   * of a release that was never stored or was replaced just before a stop.
+   */
+  async function store(release: Unstored) {
+    const { manifest, manifestBytes, placesGz, mergedGz } = release;
+    const before = unstored?.manifest ?? null;
+    unstored = release;
+    const wanted = filesOf(manifest);
+    let written = [...(await readWritten()), ...filesOf(before)];
+    // While the stored manifest cannot be read, nothing says which files are the last good copy's, so none go yet.
+    let named: string[] = [];
+    try {
+      const stored = await storage.read(MANIFEST_KEY);
+      named = stored ? filesIn(stored) : [];
+      written = await removeFiles(written, [...wanted, ...named]);
+    } catch {
+      // Noted all the same, for a later store.
+    }
+    await noteWritten([...written, ...wanted, ...named]);
     await storage.write(placesKey(manifest), placesGz);
     const key = mergedKey(manifest);
     if (key && mergedGz) await storage.write(key, mergedGz);
     await storage.write(MANIFEST_KEY, manifestBytes);
-    if (previous) {
-      const keep = new Set([placesKey(manifest), key]);
-      for (const old of [placesKey(previous), mergedKey(previous)]) {
-        if (old && !keep.has(old)) {
-          try {
-            await storage.remove(old);
-          } catch {
-            // A file left behind takes space but does no harm.
-          }
-        }
-      }
-    }
+    unstored = null;
+    await noteWritten([...wanted, ...(await removeFiles([...written, ...named], wanted))]);
   }
 
   const lastChecked = () => readLastChecked(storage);
@@ -458,8 +519,9 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
       return await afterManifest(manifestBytes, current, signal);
     } finally {
       // Written once the check has finished, so an app stopped half way
-      // through a download checks again on its next open.
-      await markChecked(storage);
+      // through a download checks again on its next open. Nor is one the app
+      // stopped noted, so the next open checks again too.
+      if (!signal?.aborted) await markChecked(storage);
     }
   }
 
@@ -471,7 +533,10 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
       if (error instanceof ReleaseError && error.problem === "format") return { status: "format_unsupported", message: error.message };
       return { status: "failed", ...failed("manifest", error) };
     }
-    if (current && manifest.data_version === current.data_version) return { status: "up_to_date" };
+    if (current && manifest.data_version === current.data_version) {
+      if (unstored) await store(unstored).catch(() => {}); // Still open; the next check tries again.
+      return { status: "up_to_date" };
+    }
     // An older release marked latest (a stale, replayed or re-pointed manifest) is never taken:
     // it would bring back what later releases changed or took out.
     if (current && isOlderRelease(manifest, current)) return { status: "older_release" };
@@ -483,7 +548,7 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
       return { status: "failed", ...failed("network", error) };
     }
     try {
-      await store(manifest, manifestBytes, downloaded.placesGz, downloaded.mergedGz);
+      await store({ manifest, manifestBytes, placesGz: downloaded.placesGz, mergedGz: downloaded.mergedGz });
     } catch (error) {
       return { status: "updated", release: downloaded.release, storageError: message(error) };
     }

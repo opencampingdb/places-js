@@ -200,7 +200,7 @@ export interface HostLog {
  * Expo one in tests. Downloads go through the given fetch, so the fake
  * server serves them.
  */
-export function nodeSqliteHost(folder: string, fetch: FetchLike, options: { bundled?: SqliteRelease; failApply?: boolean; failPointer?: boolean; failOpen?: (file: string) => boolean } = {}): SqliteHost & { log: HostLog } {
+export function nodeSqliteHost(folder: string, fetch: FetchLike, options: { bundled?: SqliteRelease; failApply?: boolean; failPointer?: boolean | (() => boolean); failOpen?: (file: string) => boolean } = {}): SqliteHost & { log: HostLog } {
   const files = nodeFileStorage(folder);
   const log: HostLog = { applied: [], downloads: [] };
   const path = (file: string) => {
@@ -211,7 +211,7 @@ export function nodeSqliteHost(folder: string, fetch: FetchLike, options: { bund
     log,
     read: (key) => files.read(key),
     write: async (key, bytes) => {
-      if (options.failPointer && key === "database.json") throw new Error("disk full");
+      if ((typeof options.failPointer === "function" ? options.failPointer() : options.failPointer) && key === "database.json") throw new Error("disk full");
       await files.write(key, bytes);
     },
     remove: (key) => files.remove(key),
