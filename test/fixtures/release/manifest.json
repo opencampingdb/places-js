@@ -12,5 +12,5 @@
   "changesets": [],
   "an_entry_from_a_later_minor": { "file": "later.ndjson.gz" },
   "licence": "ODbL-1.0",
-  "attribution": "© OpenStreetMap contributors, Open Camping DB"
+  "attribution": "© OpenStreetMap contributors, Open Camping DB. Addresses: G-NAF and suburb boundaries © Geoscape Australia"
 }

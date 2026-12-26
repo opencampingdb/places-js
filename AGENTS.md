@@ -2,6 +2,8 @@
 
 Open Camping DB is neutral. Nothing specific to any app, company or person that uses it goes in this repository: not in code, tests, examples, docs, configuration, commit messages, issues or pull requests. Examples use `example-app` and `com.example.app`. The Neutral workflow fails when a file or commit message matches the organisation's list of terms.
 
+**The code now lives in [ocdb-js](https://github.com/opencampingdb/ocdb-js), in `src/places`. Make changes there.** This repository keeps the last version of the old package for the apps still on it.
+
 This repository holds `@opencampingdb/places`, the package a Connecting app (an app that reads Open Camping DB releases) uses to read them. Keep it generic: a capability one app needs belongs here only when any Connecting app could use it.
 
 ## Running the checks
