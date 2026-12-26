@@ -55,7 +55,9 @@ function fold(text: unknown): string {
   if (typeof text !== "string") return "";
   let out = "";
   // The quotes and primes are what people type and sign writers paint for an apostrophe.
-  const plain = text.replace(/['`\u00b4\u2018\u2019\u02bb\u02bc\u2032]/g, "").normalize("NFKD").toLowerCase().replace(/\p{M}/gu, "");
+  const plain = text.replace(/['`\u00b4\u2018\u2019\u02bb\u02bc\u2032]/g, "").normalize("NFKD").toLowerCase().replace(/\p{M}/gu, "")
+    // A sigma that ends its word is still a sigma.
+    .replaceAll("\u03c2", "\u03c3");
   for (const word of plain.split(/[^\p{L}\p{N}]+/u)) if (word !== "") out += word === "mt" ? " mount" : ` ${word}`;
   return out;
 }
