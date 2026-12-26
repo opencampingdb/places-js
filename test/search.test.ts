@@ -50,6 +50,11 @@ for (const [backend, open, skip] of [
       }
     });
 
+    it("reads a sigma that ends its word as a sigma", async () => {
+      const { places } = await open(fixturePlaces().map((place) => (place.id === ID.namedCamp ? { ...place, name: "ΦΩΣ Camp" } : place)));
+      for (const text of ["φως", "φωσ", "ΦΩΣ", "ΦΩΣ camp"]) assert.deepEqual(ids(places.search(text)), [ID.namedCamp], text);
+    });
+
     it("searches the release that is open", async () => {
       const { places, next } = await open();
       assert.deepEqual(ids(places.search("wattle")), [ID.namedCamp]);
