@@ -21,7 +21,7 @@ import {
   type ReleaseProblem,
 } from "./release.js";
 import { alongRoute, type AlongOptions, type Point, type RoutePlace } from "./route.js";
-import { SearchIndex, canFind, type FoundPlace, type SearchOptions, type Searchable } from "./search.js";
+import { SearchIndex, searchLimit, type FoundPlace, type SearchOptions, type Searchable } from "./search.js";
 import type { Sha256 } from "./sha256.js";
 import { openSqlitePlaces, type SqliteHost } from "./sqlite.js";
 import { memoryStorage, type ReleaseStorage } from "./storage.js";
@@ -199,8 +199,9 @@ export interface Places {
    * Places near a route, in the order the route passes them. The route is
    * its points in travel order, such as a route service's decoded polyline;
    * between two points it is taken to run straight. A place is given once,
-   * at the point of the route nearest to it. One point is a route too. A
-   * route of tens of thousands of points takes a second or more.
+   * at the point of the route nearest to it. One point is a route too. It
+   * takes longer the more points the route has and the wider `withinKm` is:
+   * tens of thousands of points with 100 km take seconds.
    */
   along(route: readonly Point[], options?: AlongOptions): RoutePlace[];
   /**
@@ -269,7 +270,7 @@ function index(release: LoadedRelease, source: ReleaseInfo["source"]): Open {
 
 function* searchables(places: readonly Place[]): Generator<Searchable> {
   for (const { id, kind, group, location, name, label, facts } of places) {
-    yield { id, kind, group, ...location, name, label: label?.text, suburb: facts?.address?.suburb, town: facts?.locality?.name, state: facts?.address?.state };
+    yield { id, kind, group, lat: location.lat, lon: location.lon, name, label: label?.text, suburb: facts?.address?.suburb, town: facts?.locality?.name, state: facts?.address?.state };
   }
 }
 
@@ -704,13 +705,15 @@ export async function openPlaces(options: OpenOptions = {}): Promise<Places> {
           if ((!kinds || kinds.has(place.kind)) && (!groups || groups.has(place.group))) yield place;
         }
       }
-      return alongRoute(route, alongOptions, locate).map(({ id, ...nearest }) => ({ place: byId.get(id)!, ...nearest }));
+      const { found, limit } = alongRoute(route, alongOptions, locate);
+      return found.slice(0, limit).map(({ id, ...nearest }) => ({ place: byId.get(id)!, ...nearest }));
     },
     search(text, searchOptions = {}) {
-      if (!canFind(searchOptions)) return [];
+      const limit = searchLimit(searchOptions);
+      if (limit === 0) return [];
       const o = current;
       o.search ??= new SearchIndex(searchables(o.release.places));
-      return o.search.search(text, searchOptions).map(({ id, ...rest }) => ({ place: o.byId.get(id)!, ...rest }));
+      return o.search.search(text, searchOptions).slice(0, limit).map(({ id, ...rest }) => ({ place: o.byId.get(id)!, ...rest }));
     },
     displayName(place) {
       return displayNameOf(place);

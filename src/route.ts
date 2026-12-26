@@ -10,7 +10,7 @@ export interface Point {
 export interface AlongOptions {
   /** How far from the route to look, in kilometres in a straight line. Defaults to 5. */
   withinKm?: number | undefined;
-  /** Leaves out the route before this many kilometres from its start: how far the person has come, or `alongKm` of the last place shown, to show more. Defaults to 0. */
+  /** Leaves out the route before this many kilometres from its start: how far the person has come, for example. Defaults to 0. */
   fromKm?: number | undefined;
   /** Only these kinds. */
   kinds?: readonly Kind[] | undefined;
@@ -185,13 +185,15 @@ export const isPoint = (value: Point | undefined): boolean =>
 /**
  * The ids of the places near a route, in the order the route passes them.
  * `locate` gives every place in a circle, and may give others and the same one twice.
+ * All are returned, for the caller to take the first `limit` it can read.
  */
 export function alongRoute(
   route: readonly Point[],
   options: AlongOptions,
   locate: (centre: Point, radiusKm: number) => Iterable<{ id: string; location: Point }>,
-): Array<Nearest & { id: string }> {
-  const { withinKm = 5, fromKm = 0 } = options;
+): { limit: number; found: Array<Nearest & { id: string }> } {
+  const withinKm = options.withinKm ?? 5;
+  const fromKm = options.fromKm ?? 0;
   if (route.length === 0) throw new RangeError("along: route must have at least one point");
   // Not `every`, which passes over the holes of an array.
   for (const one of route) if (!isPoint(one)) throw new RangeError("along: each point's lat must be between -90 and 90 and lon between -180 and 180");
@@ -199,7 +201,7 @@ export function alongRoute(
   if (!Number.isFinite(fromKm) || fromKm < 0) throw new RangeError("along: fromKm must be a number 0 or more");
   const limit = options.limit ?? 100;
   if (!Number.isInteger(limit) || limit < 0) throw new RangeError("along: limit must be a whole number 0 or more");
-  if (limit === 0 || options.kinds?.length === 0 || options.groups?.length === 0) return [];
+  if (limit === 0 || options.kinds?.length === 0 || options.groups?.length === 0) return { limit, found: [] };
 
   const line = new Route(route, withinKm, fromKm);
   const found = new Map<string, Nearest>();
@@ -211,8 +213,6 @@ export function alongRoute(
       if (!before || nearest.distanceKm < before.distanceKm - SAME * EARTH_RADIUS_KM) found.set(id, nearest);
     }
   }
-  return [...found]
-    .map(([id, nearest]) => ({ id, ...nearest }))
-    .sort((a, b) => a.alongKm - b.alongKm || a.distanceKm - b.distanceKm || (a.id < b.id ? -1 : 1))
-    .slice(0, limit);
+  const sorted = [...found].map(([id, nearest]) => ({ id, ...nearest })).sort((a, b) => a.alongKm - b.alongKm || a.distanceKm - b.distanceKm || (a.id < b.id ? -1 : 1));
+  return { limit, found: sorted };
 }

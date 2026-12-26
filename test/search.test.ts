@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import { openPlaces, type AlongOptions, type Places, type Point, type SearchOptions } from "../src/index.js";
 import { ID, MANIFEST_URL, fakeServer, fixturePlaces, makeRelease } from "./helpers.js";
@@ -66,6 +67,12 @@ for (const [backend, open, skip] of [
       assert.deepEqual(ids(places.search("camp")).map((id) => id.slice(-1)), ["6", "7", "8", "9"]);
     });
 
+    it("ignores fields of a location it does not know", async () => {
+      const [first] = fixturePlaces();
+      const { places } = await open([{ ...first, location: { ...(first!.location as object), id: "x", kind: "centroid" } }]);
+      assert.deepEqual(ids(places.search("camp", { kinds: [first!.kind as string] })), [first!.id]);
+    });
+
     it("refuses a search from a point not on the Earth", async () => {
       const { places } = await open();
       assert.throws(() => places.search("camp", { near: { lat: 91, lon: 0 } }), RangeError);
@@ -100,3 +107,48 @@ for (const [backend, open, skip] of [
     });
   });
 }
+
+describe("damaged records, SQLite", { skip: sqlite ? false : "node:sqlite is not in this Node" }, () => {
+  const damage = {
+    "is cut short": "record = '{'",
+    "is bytes": "record = CAST(record AS BLOB)",
+    "is not an object": "record = '5'",
+    "is null in JSON": "record = 'null'",
+    "has no id": "record = '{}'",
+  };
+  for (const [what, change] of Object.entries(damage)) {
+    it(`passes over a record that ${what}`, async () => {
+      const server = fakeServer();
+      publish(server, makeSqliteRelease());
+      const folder = temporaryFolder();
+      const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch) });
+      const { location } = places.get(ID.namedCamp)!;
+      const { file } = JSON.parse(readFileSync(join(folder, "database.json"), "utf8")) as { file: string };
+      const db = new sqlite!.DatabaseSync(join(folder, file));
+      db.exec(`UPDATE places SET ${change} WHERE id = '${ID.namedCamp}'`);
+      db.close();
+      const all = { radiusKm: 1000, limit: 7 };
+      const near = places.near(location.lat, location.lon, all).map(({ place }) => place.id);
+      assert.ok(near.length > 0 && !near.includes(ID.namedCamp));
+      // The next one takes its place.
+      assert.deepEqual(places.near(location.lat, location.lon, { ...all, limit: 1 }).map(({ place }) => place.id), near.slice(0, 1));
+      assert.deepEqual(places.along([location], { withinKm: 1000, limit: 1 }).map(({ place }) => place.id), near.slice(0, 1));
+      const found = ids(places.search("camp"));
+      assert.ok(found.length > 0 && !found.includes(ID.namedCamp));
+      assert.equal(places.search("camp", { limit: 1 }).length, 1);
+    });
+  }
+
+  it("searches when a column holds what it should not", async () => {
+    const server = fakeServer();
+    publish(server, makeSqliteRelease());
+    const folder = temporaryFolder();
+    const places = await openPlaces({ fetch: server.fetch, manifestUrl: MANIFEST_URL, sqlite: nodeSqliteHost(folder, server.fetch) });
+    const { file } = JSON.parse(readFileSync(join(folder, "database.json"), "utf8")) as { file: string };
+    const db = new sqlite!.DatabaseSync(join(folder, file));
+    db.exec(`UPDATE places SET kind = CAST(kind AS BLOB) WHERE id = '${ID.namedCamp}'; UPDATE places SET lat = 'north' WHERE id = '${ID.labelled}'`);
+    db.close();
+    const found = places.search("camp", { near: { lat: -35, lon: 149 } });
+    assert.ok(found.length > 0 && found.every(({ place, distanceKm }) => place.id !== ID.namedCamp && Number.isFinite(distanceKm)));
+  });
+});

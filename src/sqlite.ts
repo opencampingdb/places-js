@@ -29,7 +29,7 @@ import {
   type Manifest,
   type ManifestFile,
 } from "./release.js";
-import { SearchIndex, canFind, type Searchable } from "./search.js";
+import { SearchIndex, searchLimit, type Searchable } from "./search.js";
 import type { ReleaseStorage } from "./storage.js";
 
 /** The database layouts (`layout_version`) this package reads. A release of any other layout is refused. */
@@ -301,11 +301,15 @@ function* locate(conn: SqliteConnection, lat: number, lon: number, radiusKm: num
   }
 }
 
+/** The rows that hold what they should, as every release's do. A damaged one is left out. */
+const READABLE = `CASE typeof(record) WHEN 'text' THEN json_valid(record) ELSE 0 END AND typeof(id) = 'text' AND typeof(kind) = 'text' AND typeof("group") = 'text'
+      AND typeof(lat) IN ('real', 'integer') AND typeof(lon) IN ('real', 'integer')`;
+
 /** What every place is searched by. SQLite finds the few texts wanted in each record: parsing every record takes many times as long. */
 function* searchables(conn: SqliteConnection): Generator<Searchable> {
   const sql = `SELECT id, kind, "group", lat, lon, name, json_extract(record, '$.label.text') AS label, json_extract(record, '$.facts.address.suburb') AS suburb,
       json_extract(record, '$.facts.locality.name') AS town, json_extract(record, '$.facts.address.state') AS state
-    FROM places WHERE id > ? AND json_valid(record) ORDER BY id LIMIT 5000`;
+    FROM places WHERE id > ? AND ${READABLE} ORDER BY id LIMIT 5000`;
   for (let last = ""; ; ) {
     // Some at a time, so the rows are not all in memory at once.
     const rows = conn.all(sql, [last]) as unknown as Searchable[];
@@ -774,8 +778,22 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
     return JSON.parse(record) as Place;
   }
 
-  /** A place whose id was just read from the same release. */
-  const read = (o: Open, id: string) => parse(o.conn.all("SELECT record FROM places WHERE id = ?", [id])[0]?.record);
+  /** The first `limit` of the places found. One whose record cannot be read, which no release should hold, is passed over. */
+  function readable<T extends { id: string }>(o: Open, found: Iterable<T>, limit: number): Array<Omit<T, "id"> & { place: Place }> {
+    const out: Array<Omit<T, "id"> & { place: Place }> = [];
+    for (const { id, ...rest } of found) {
+      if (out.length >= limit) break;
+      const record = o.conn.all("SELECT record FROM places WHERE id = ?", [id])[0]?.record;
+      let place: Place | null;
+      try {
+        place = parse(record);
+      } catch {
+        continue;
+      }
+      if (typeof place?.id === "string") out.push({ place, ...rest });
+    }
+    return out;
+  }
 
   const places: Places = {
     get info() {
@@ -828,28 +846,21 @@ export async function openSqlitePlaces(options: OpenOptions, host: SqliteHost, n
       }
       // Sorted on ids and distances alone, so only the records of the places returned are read.
       found.sort((a, b) => a.distanceKm - b.distanceKm || (a.id < b.id ? -1 : 1));
-      const seen = new Set<string>();
-      const out: NearbyPlace[] = [];
-      for (const hit of found) {
-        if (out.length >= limit) break;
-        // Two boxes never overlap, but a place on longitude 180 can be read from both.
-        if (seen.has(hit.id)) continue;
-        seen.add(hit.id);
-        out.push({ place: read(o, hit.id), distanceKm: hit.distanceKm });
-      }
-      return out;
+      // Two boxes never overlap, but a place on longitude 180 can be read from both, and then comes twice in a row.
+      return readable(o, found.filter((hit, i) => hit.id !== found[i - 1]?.id), limit);
     },
     along(route, alongOptions = {}) {
       const o = now();
       const { kinds, groups } = alongOptions;
-      const found = alongRoute(route, alongOptions, (centre, radiusKm) => locate(o.conn, centre.lat, centre.lon, radiusKm, kinds, groups));
-      return found.map(({ id, ...nearest }) => ({ place: read(o, id), ...nearest }));
+      const { found, limit } = alongRoute(route, alongOptions, (centre, radiusKm) => locate(o.conn, centre.lat, centre.lon, radiusKm, kinds, groups));
+      return readable(o, found, limit);
     },
     search(text, searchOptions = {}) {
-      if (!canFind(searchOptions)) return [];
+      const limit = searchLimit(searchOptions);
+      if (limit === 0) return [];
       const o = now();
       o.search ??= new SearchIndex(searchables(o.conn));
-      return o.search.search(text, searchOptions).map(({ id, ...rest }) => ({ place: read(o, id), ...rest }));
+      return readable(o, o.search.search(text, searchOptions), limit);
     },
     displayName(place) {
       return displayNameOf(place);

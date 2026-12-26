@@ -114,13 +114,14 @@ for (const { place, distanceKm } of places.search("lake epp", { near: { lat: -36
 
 ```ts
 const stops = places.along(route, { withinKm: 5, groups: ["overnight"], limit: 20 });
-const more = places.along(route, { withinKm: 5, groups: ["overnight"], limit: 20, fromKm: stops.at(-1)?.alongKm });
+const ahead = places.along(route, { withinKm: 5, groups: ["overnight"], limit: 20, fromKm: 140 }); // 140 km into the trip
 ```
 
 - `route` is its points in travel order, as `{ lat, lon }`, such as a route service's decoded polyline. Between two points it is taken to run straight. One point is a route too.
 - `distanceKm` is how far the place is from the nearest point of the route, in a straight line, and `alongKm` how far along the route that point is. Each place is given once, at the point nearest to it.
-- `fromKm` leaves out the route before it. Give how far the person has come, or the last place's `alongKm` for more: that place, and any beside it, comes again first, so pass over the ids you have.
-- A point that is not on the Earth, or a route with none, throws a `RangeError`. A route of tens of thousands of points takes a second or more.
+- `fromKm` leaves out the route before it, for how far the person has come. A place beside that point is then nearest to the point itself. To show more places, raise `limit` rather than `fromKm`.
+- A point that is not on the Earth, or a route with none, throws a `RangeError`.
+- The call takes longer the more points the route has and the wider `withinKm` is. In Node, 50,000 points take half a second within 5 km and 5 seconds within 100 km, or under a second with `groups: ["overnight"]`. A phone is slower.
 
 ### Storage
 

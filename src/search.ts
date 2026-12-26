@@ -99,7 +99,7 @@ export class SearchIndex {
    * first, or without one, by the words of the name.
    */
   search(text: string, options: SearchOptions): Array<{ id: string; distanceKm?: number }> {
-    const { near, limit = 20 } = options;
+    const { near } = options;
     const folded = fold(text);
     const wanted = [...new Set(folded.split(" ").slice(1))].map((word) => ` ${word}`);
     if (wanted.length === 0) return [];
@@ -116,14 +116,15 @@ export class SearchIndex {
       found.push({ rank, distance: near ? distanceKm(near.lat, near.lon, entry.lat, entry.lon) : 0, entry });
     }
     found.sort((a, b) => a.rank - b.rank || a.distance - b.distance || compare(a.entry.all, b.entry.all) || (a.entry.id < b.entry.id ? -1 : 1));
-    return found.slice(0, limit).map(({ entry, distance }) => (near ? { id: entry.id, distanceKm: distance } : { id: entry.id }));
+    return found.map(({ entry, distance }) => (near ? { id: entry.id, distanceKm: distance } : { id: entry.id }));
   }
 }
 
-/** Checks `search`'s options. False when they leave nothing to find. */
-export function canFind(options: SearchOptions): boolean {
-  const { near, limit = 20 } = options;
+/** Checks `search`'s options. Gives the most places to return: 0 when the options leave nothing to find. */
+export function searchLimit(options: SearchOptions): number {
+  const { near } = options;
+  const limit = options.limit ?? 20;
   if (near && !isPoint(near)) throw new RangeError("search: near's lat must be between -90 and 90 and lon between -180 and 180");
   if (!Number.isInteger(limit) || limit < 0) throw new RangeError("search: limit must be a whole number 0 or more");
-  return limit > 0 && options.kinds?.length !== 0 && options.groups?.length !== 0;
+  return options.kinds?.length === 0 || options.groups?.length === 0 ? 0 : limit;
 }
